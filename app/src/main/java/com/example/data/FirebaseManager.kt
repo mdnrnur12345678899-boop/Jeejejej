@@ -173,6 +173,162 @@ object FirebaseManager {
         return list
     }
 
+    enum class PhotoClaimStatus {
+        CLAIMED,
+        ALREADY_CLAIMED,
+        ERROR_LOCAL_ONLY
+    }
+
+    /**
+     * Fetches ALL claimed photo keys from Firebase RTDB (?shallow=true) in a SINGLE request
+     * and returns indices grouped by category prefix ("male", "female", "nature").
+     */
+    suspend fun syncAllClaimedPhotoKeys(context: Context): Map<String, Set<Int>> = withContext(Dispatchers.IO) {
+        val sp = context.getSharedPreferences(PREF_FIREBASE, Context.MODE_PRIVATE)
+        val mergedKeys = HashSet(sp.getStringSet("used_photo_keys", emptySet()) ?: emptySet())
+
+        try {
+            val url = URL("${FirebaseConfig.RTDB_URL}/used_photos.json?shallow=true")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                useCaches = false
+                setRequestProperty("Cache-Control", "no-cache")
+                connectTimeout = 2_500
+                readTimeout = 2_500
+            }
+            if (conn.responseCode in 200..299) {
+                val body = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
+                if (body != "null" && body.trim().startsWith("{")) {
+                    val json = JSONObject(body)
+                    val keys = json.keys()
+                    var changed = false
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        if (k.isNotBlank() && mergedKeys.add(k)) {
+                            changed = true
+                        }
+                    }
+                    if (changed) {
+                        sp.edit().putStringSet("used_photo_keys", mergedKeys).commit()
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+
+        val grouped = HashMap<String, MutableSet<Int>>()
+        for (k in mergedKeys) {
+            val sep = k.indexOf('_')
+            if (sep > 0) {
+                val cat = k.substring(0, sep).lowercase()
+                val idx = k.substring(sep + 1).toIntOrNull()
+                if (idx != null) {
+                    grouped.getOrPut(cat) { HashSet() }.add(idx)
+                }
+            }
+        }
+        grouped
+    }
+
+    /**
+     * Releases a locally/remotely reserved photo key if the upload failed before completing.
+     */
+    suspend fun releaseUnclaimedPhotoKey(context: Context, photoKey: String) = withContext(Dispatchers.IO) {
+        val sp = context.getSharedPreferences(PREF_FIREBASE, Context.MODE_PRIVATE)
+        val updated = HashSet(sp.getStringSet("used_photo_keys", emptySet()) ?: emptySet())
+        if (updated.remove(photoKey)) {
+            sp.edit().putStringSet("used_photo_keys", updated).commit()
+        }
+        try {
+            val url = URL("${FirebaseConfig.RTDB_URL}/used_photos/$photoKey.json")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "DELETE"
+                connectTimeout = 2_500
+                readTimeout = 2_500
+            }
+            conn.responseCode
+        } catch (_: Exception) {}
+    }
+
+    /**
+     * Fetches claimed photo keys from Firebase RTDB (?shallow=true) and merges them locally
+     * so photos already used by any friend are immediately removed from this user's pool.
+     */
+    suspend fun syncClaimedPhotoIndices(context: Context, categoryPrefix: String): Set<Int> {
+        val all = syncAllClaimedPhotoKeys(context)
+        return all[categoryPrefix.lowercase()] ?: emptySet()
+    }
+
+    /**
+     * Atomically claims a photo key using Firebase RTDB ETag (If-Match).
+     * Guarantees mutual exclusion: if 2 users tap at the same time, only 1 succeeds
+     * and the other receives ALREADY_CLAIMED and moves on to another unused pic.
+     */
+    suspend fun claimPhotoAtomically(context: Context, photoKey: String): PhotoClaimStatus = withContext(Dispatchers.IO) {
+        val sp = context.getSharedPreferences(PREF_FIREBASE, Context.MODE_PRIVATE)
+        val localUsed = HashSet(sp.getStringSet("used_photo_keys", emptySet()) ?: emptySet())
+        if (localUsed.contains(photoKey)) {
+            return@withContext PhotoClaimStatus.ALREADY_CLAIMED
+        }
+
+        val urlStr = "${FirebaseConfig.RTDB_URL}/used_photos/$photoKey.json"
+        try {
+            val getConn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                useCaches = false
+                setRequestProperty("Cache-Control", "no-cache")
+                setRequestProperty("X-Firebase-ETag", "true")
+                connectTimeout = 2_500
+                readTimeout = 2_500
+            }
+            val getCode = getConn.responseCode
+            val etag = getConn.getHeaderField("ETag")
+            val body = if (getCode in 200..299) {
+                BufferedReader(InputStreamReader(getConn.inputStream)).use { it.readText().trim() }
+            } else {
+                ""
+            }
+
+            if (getCode in 200..299 && body != "null" && body.isNotBlank()) {
+                localUsed.add(photoKey)
+                sp.edit().putStringSet("used_photo_keys", localUsed).commit()
+                return@withContext PhotoClaimStatus.ALREADY_CLAIMED
+            }
+
+            if (getCode in 200..299) {
+                val putConn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "PUT"
+                    useCaches = false
+                    connectTimeout = 2_500
+                    readTimeout = 2_500
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                    if (!etag.isNullOrBlank()) {
+                        setRequestProperty("If-Match", etag)
+                    }
+                }
+                OutputStreamWriter(putConn.outputStream).use { os ->
+                    os.write(JSONObject().apply {
+                        put("usedAt", System.currentTimeMillis())
+                        put("deviceHash", photoKey.hashCode())
+                    }.toString())
+                    os.flush()
+                }
+                val putCode = putConn.responseCode
+                localUsed.add(photoKey)
+                sp.edit().putStringSet("used_photo_keys", localUsed).commit()
+                return@withContext when {
+                    putCode in 200..299 -> PhotoClaimStatus.CLAIMED
+                    putCode == 412 -> PhotoClaimStatus.ALREADY_CLAIMED
+                    else -> PhotoClaimStatus.ERROR_LOCAL_ONLY
+                }
+            }
+        } catch (_: Exception) {}
+
+        localUsed.add(photoKey)
+        sp.edit().putStringSet("used_photo_keys", localUsed).commit()
+        PhotoClaimStatus.ERROR_LOCAL_ONLY
+    }
+
     /**
      * Checks if a specific photo key has been marked used in Firebase RTDB or locally.
      */
@@ -186,12 +342,18 @@ object FirebaseManager {
             val url = URL(urlStr)
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
+                useCaches = false
+                setRequestProperty("Cache-Control", "no-cache")
                 connectTimeout = 5_000
                 readTimeout = 5_000
             }
             if (conn.responseCode in 200..299) {
-                val body = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText() }
-                return@withContext body != "null" && body.isNotBlank()
+                val body = BufferedReader(InputStreamReader(conn.inputStream)).use { it.readText().trim() }
+                if (body != "null" && body.isNotBlank()) {
+                    val updated = HashSet(localUsed).apply { add(photoKey) }
+                    sp.edit().putStringSet("used_photo_keys", updated).commit()
+                    return@withContext true
+                }
             }
         } catch (_: Exception) {}
         false
@@ -204,7 +366,7 @@ object FirebaseManager {
         val sp = context.getSharedPreferences(PREF_FIREBASE, Context.MODE_PRIVATE)
         val currentSet = HashSet(sp.getStringSet("used_photo_keys", emptySet()) ?: emptySet())
         currentSet.add(photoKey)
-        sp.edit().putStringSet("used_photo_keys", currentSet).apply()
+        sp.edit().putStringSet("used_photo_keys", currentSet).commit()
 
         val urlStr = "${FirebaseConfig.RTDB_URL}/used_photos/$photoKey.json"
         try {

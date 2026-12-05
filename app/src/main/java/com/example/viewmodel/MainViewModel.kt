@@ -9,25 +9,19 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.BalanceResult
 import com.example.data.BaseUrlItem
+import com.example.data.CustomPpFolderManager
 import com.example.data.DeviceIdentityManager
 import com.example.data.FacebookLanguages
 import com.example.data.FbLanguageOption
 import com.example.data.FirebaseConfig
 import com.example.data.FirebaseManager
 import com.example.data.IntegrityGuard
-import com.example.data.LocalProxyRelay
 import com.example.data.NoticeItem
 import com.example.data.NoticeManager
 import com.example.data.NumberAllocResult
 import com.example.data.OtpManager
-import com.example.data.PhoneCountryResolver
 import com.example.data.PpCategory
 import com.example.data.ProfilePhotoBank
-import com.example.data.ProxyCountryMode
-import com.example.data.ProxyLineParser
-import com.example.data.ProxyProtocol
-import com.example.data.ProxyTestResult
-import com.example.data.WebViewProxyController
 import com.example.data.RcApiClient
 import com.example.data.TerminalRangeItem
 import com.example.data.TotpHelper
@@ -54,6 +48,7 @@ import java.util.regex.Pattern
 
 sealed interface ActiveDialog {
     data object None : ActiveDialog
+    data object LoginCookie : ActiveDialog
     data object RangePicker : ActiveDialog
     data object RcApiKey : ActiveDialog
     data object SpeedSelector : ActiveDialog
@@ -66,7 +61,7 @@ sealed interface ActiveDialog {
     data object LanguagePicker : ActiveDialog
     data object AutoPpPicker : ActiveDialog
     data object UserAgentPicker : ActiveDialog
-    data object ProxySettings : ActiveDialog
+    data object ConfirmClearSheet : ActiveDialog
     data class TwoFaSavePrompt(
         val uid: String,
         val cookies: String,
@@ -93,6 +88,9 @@ sealed interface WebCommand {
     data class EvalAutoPpJs(val script: String) : WebCommand
     data class NativeTapAutoPp(val xRatio: Float, val yRatio: Float) : WebCommand
     data object CloseAutoPpTab : WebCommand
+    data class OpenUidCheckTab(val url: String) : WebCommand
+    data class EvalUidCheckJs(val script: String) : WebCommand
+    data object CloseUidCheckTab : WebCommand
     data object SyncCookiesForUid : WebCommand
     data class ExportCsv(val csvData: String) : WebCommand
 }
@@ -112,6 +110,7 @@ data class MainUiState(
     val rcBaseUrl: String = Z.RC_BASE_URL,
     val savedPassword: String = "",
     val customNamesList: String = "",
+    val autoCreateGender: String = "male",
     val mailModList: String = "",
     val dongVanApiKey: String = "",
     val savedSheetData: String = "",
@@ -123,6 +122,7 @@ data class MainUiState(
     val isAutoPpTabOpen: Boolean = false,
     val autoPpCategory: PpCategory? = null,
     val autoPpPhotoIndex: Int = 0,
+    val autoPpCompletedSeq: Int = 0,
     val autoPpStatus: String = "Idle",
     val autoPpFilePath: String = "",
     val slot0Number: String = "",
@@ -147,9 +147,24 @@ data class MainUiState(
     val currentUserAgent: String = "",
     val currentDeviceId: String = "",
     val currentDeviceLabel: String = "",
+    // First-UID Cookie Lock & Cookie Login
     val capturedUid: String = "",
     val capturedCookie: String = "",
-    val capturedHasXs: Boolean = false
+    val capturedHasXs: Boolean = false,
+    // Custom PP Folder & Auto/Custom Switch
+    val isCustomPpMode: Boolean = false,
+    val customPpFolderUri: String = "",
+    val customPpFolderName: String = "",
+    val customPpCount: Int = 0,
+    val customPpNextIndex: Int = 0,
+    val customPpPreviewUri: String = "",
+    // Live UID Check (View Sheet -> dongvanfb.net/check_live_uid/)
+    val isUidCheckTabOpen: Boolean = false,
+    val uidCheckStatusText: String = "Idle",
+    val uidCheckSubmittedList: List<String> = emptyList(),
+    val uidCheckLiveCount: Int = 0,
+    val uidCheckDeadCount: Int = 0,
+    val uidCheckStatuses: Map<String, String> = emptyMap()
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -173,10 +188,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val bgSlotJobs = arrayOf<Job?>(null, null)
     private val bgSlotTimeoutJobs = arrayOf<Job?>(null, null)
 
-    private val mailOtpToken = AtomicLong(0L)
-    private var mailOtpJob: Job? = null
     private var autoPpTimeoutJob: Job? = null
+    private var autoPpHeartbeatJob: Job? = null
+    private var autoUidCheckCloseJob: Job? = null
     private var uidCookieWatcherJob: Job? = null
+    private var pendingAutoPpCategory: PpCategory? = null
+    private var pendingAutoPpIndex: Int? = null
+    private var pendingCustomPrevIndex: Int? = null
+    private var pendingCustomModeActive: Boolean = false
 
     private var fullRangesForTab: List<TerminalRangeItem> = emptyList()
     private var startupNoticeDismissedThisLaunch = false
@@ -195,9 +214,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         NoticeManager.ensureLoaded(appContext)
         BackgroundPollingEngine.ensureChannels(appContext)
         BackgroundPollingEngine.ensureNoticesPolling(appContext)
-        LocalProxyRelay.setErrorListener { err ->
-            showToast("⚠️ Proxy: $err")
-        }
 
         val immediateUnseen = NoticeManager.getUnseenStartupNotice(appContext)
         if (immediateUnseen != null) {
@@ -209,6 +225,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 BackgroundPollingEngine.fetchAndProcessNotices(appContext)
             } catch (_: Exception) {}
         }
+
+        refreshCustomPpFolderSummary()
 
         viewModelScope.launch {
             OtpManager.liveStatus.collect { live ->
@@ -279,14 +297,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val storedLocale = (sp.getString(KEY_FB_LOCALE, "en_US") ?: "en_US").trim().ifEmpty { "en_US" }
         val savedUa = sp.getString("custom_user_agent", "") ?: ""
-        val savedProxyEnabled = sp.getBoolean(KEY_PROXY_ENABLED, false)
-        val savedProxyMode = runCatching {
-            ProxyCountryMode.valueOf(sp.getString(KEY_PROXY_COUNTRY_MODE, ProxyCountryMode.AUTO_CN.name) ?: ProxyCountryMode.AUTO_CN.name)
-        }.getOrDefault(ProxyCountryMode.AUTO_CN)
-        val savedProxyProto = runCatching {
-            ProxyProtocol.valueOf(sp.getString(KEY_PROXY_PROTOCOL, ProxyProtocol.SOCKS5.name) ?: ProxyProtocol.SOCKS5.name)
-        }.getOrDefault(ProxyProtocol.SOCKS5)
-        val savedProxyLine = sp.getString(KEY_PROXY_RAW_LINE, "") ?: ""
 
         val cachedStatus = FirebaseManager.getCachedAppControlStatus(appContext)
         val initialDevice = DeviceIdentityManager.rotateIdentity(appContext)
@@ -305,6 +315,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             rcBaseUrl = Z.RC_BASE_URL,
             savedPassword = sp.getString(KEY_PASSWORD, "") ?: "",
             customNamesList = sp.getString(KEY_CUSTOM_NAMES_LIST, "") ?: "",
+            autoCreateGender = (sp.getString(KEY_AUTO_CREATE_GENDER, "male") ?: "male")
+                .lowercase().let { if (it == "female") "female" else "male" },
             mailModList = sp.getString(KEY_SAVED_MAIL_MOD_LIST, "") ?: "",
             dongVanApiKey = sp.getString(KEY_DONGVAN_API_KEY, "") ?: "",
             savedSheetData = sp.getString(KEY_SAVED_SHEET, "") ?: "",
@@ -315,10 +327,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             telegramChannelUrl = cachedStatus.telegramUrl,
             currentDeviceId = initialDevice.deviceId,
             currentDeviceLabel = initialDevice.label,
-            isProxyEnabled = savedProxyEnabled,
-            proxyCountryMode = savedProxyMode,
-            proxyProtocol = savedProxyProto,
-            proxyRawLine = savedProxyLine
+            isCustomPpMode = CustomPpFolderManager.isCustomModeEnabled(appContext),
+            uidCheckStatuses = loadUidCheckStatuses()
         )
     }
 
@@ -328,13 +338,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openDialog(dialog: ActiveDialog) {
-        _uiState.update {
-            it.copy(
-                activeDialog = dialog,
-                proxyTestStatus = if (dialog is ActiveDialog.ProxySettings) "" else it.proxyTestStatus,
-                isTestingProxy = if (dialog is ActiveDialog.ProxySettings) false else it.isTestingProxy
-            )
-        }
+        _uiState.update { it.copy(activeDialog = dialog) }
         if (dialog is ActiveDialog.RangePicker) {
             loadRangesForTab(_uiState.value.rangeTabIndex)
             refreshBalance()
@@ -429,6 +433,100 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showToast("🌐 User-Agent সেট করা হয়েছে")
     }
 
+    fun openLoginCookieDialog() {
+        openDialog(ActiveDialog.LoginCookie)
+    }
+
+    fun loginWithCookie(rawCookie: String) {
+        var clean = rawCookie.trim()
+        if (clean.startsWith("\"") && clean.endsWith("\"") && clean.length >= 2) {
+            clean = clean.substring(1, clean.length - 1).trim()
+        }
+        if (clean.isEmpty()) {
+            showToast("❌ দয়া করে কুকি দিন")
+            return
+        }
+
+        // Support JSON array cookie export (e.g. Cookie-Editor) as well as semicolon/newline strings
+        val normalizedCookie = if (clean.startsWith("[")) {
+            try {
+                val arr = org.json.JSONArray(clean)
+                val pairs = mutableListOf<String>()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val name = obj.optString("name").trim()
+                    val value = obj.optString("value").trim()
+                    if (name.isNotEmpty()) {
+                        pairs.add("$name=$value")
+                    }
+                }
+                pairs.joinToString("; ")
+            } catch (_: Exception) {
+                clean.replace("\r", "").replace("\n", "; ")
+            }
+        } else {
+            clean.replace("\r", "").replace("\n", "; ")
+        }
+
+        val cookieParts = normalizedCookie.split(";")
+            .map { it.trim() }
+            .filter { part ->
+                val eq = part.indexOf('=')
+                eq > 0 && part.substring(0, eq).trim().isNotEmpty()
+            }
+
+        val cUserPart = cookieParts.firstOrNull {
+            it.substringBefore('=').trim().equals("c_user", ignoreCase = true)
+        }
+        val uid = cUserPart?.substringAfter('=')?.trim()?.takeIf { it.all(Char::isDigit) }
+            ?: run {
+                val matcher = Pattern.compile("(?:^|;\\s*)c_user=(\\d+)").matcher(normalizedCookie)
+                if (matcher.find()) matcher.group(1)?.trim().orEmpty() else ""
+            }
+
+        if (uid.isEmpty() || uid == "0") {
+            showToast("❌ কুকিতে সঠিক c_user (UID) পাওয়া যায়নি")
+            return
+        }
+
+        val optimized = getOptimizedCookieString(cookieParts.joinToString("; "))
+        val hasXs = cookieParts.any {
+            it.substringBefore('=').trim().equals("xs", ignoreCase = true) &&
+                it.substringAfter('=').trim().isNotEmpty()
+        }
+
+        _uiState.update {
+            it.copy(
+                isFbAutomationFlowActive = false,
+                capturedUid = uid,
+                capturedCookie = optimized,
+                capturedHasXs = hasXs,
+                resultStatus = "Logged in: $uid",
+                activeDialog = ActiveDialog.None
+            )
+        }
+
+        val locale = _uiState.value.fbLocale
+        val targetUrl = "${Z.FACEBOOK_MOBILE_URL}?locale=$locale"
+        val cookieManager = android.webkit.CookieManager.getInstance()
+        cookieManager.setAcceptCookie(true)
+        cookieManager.removeAllCookies {
+            for (part in cookieParts) {
+                val cookieAttr = "$part; Domain=${Z.FB_COOKIE_DOMAIN}; Path=/; Secure"
+                cookieManager.setCookie(Z.FACEBOOK_ROOT_URL, cookieAttr)
+                cookieManager.setCookie(Z.FACEBOOK_MOBILE_URL, cookieAttr)
+                cookieManager.setCookie(Z.FACEBOOK_MBASIC_URL, cookieAttr)
+                cookieManager.setCookie(Z.FACEBOOK_LIMITED_ROOT_URL, cookieAttr)
+            }
+            val localeCookie = "locale=$locale; Domain=${Z.FB_COOKIE_DOMAIN}; Path=/"
+            cookieManager.setCookie(Z.FACEBOOK_ROOT_URL, localeCookie)
+            cookieManager.setCookie(Z.FACEBOOK_MOBILE_URL, localeCookie)
+            cookieManager.flush()
+            _webCommands.tryEmit(WebCommand.LoadMainUrl(targetUrl))
+        }
+        showToast("✅ কুকি লগইন সফল • UID: $uid")
+    }
+
     fun openUserAgentDialog() {
         openDialog(ActiveDialog.UserAgentPicker)
     }
@@ -442,161 +540,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onDeleteSessionClick()
     }
 
-    fun saveProxySettings(
-        countryMode: ProxyCountryMode,
-        protocol: ProxyProtocol,
-        rawLine: String
-    ) {
-        val clean = rawLine.trim()
-        if (clean.isEmpty()) {
-            disableProxySettings()
-            return
-        }
-        val testIso = if (countryMode == ProxyCountryMode.AUTO_CN) "bd" else null
-        val parsed = ProxyLineParser.parse(clean, protocol, testIso)
-        if (parsed == null) {
-            showToast("❌ সঠিক Proxy লিখুন (যেমন: host:port:user:pass)")
-            return
-        }
-        sp.edit()
-            .putBoolean(KEY_PROXY_ENABLED, true)
-            .putString(KEY_PROXY_COUNTRY_MODE, countryMode.name)
-            .putString(KEY_PROXY_PROTOCOL, protocol.name)
-            .putString(KEY_PROXY_RAW_LINE, clean)
-            .apply()
-        _uiState.update {
-            it.copy(
-                isProxyEnabled = true,
-                proxyCountryMode = countryMode,
-                proxyProtocol = protocol,
-                proxyRawLine = clean,
-                activeDialog = ActiveDialog.None
-            )
-        }
-        showToast("✅ Proxy Ready: ${countryMode.label} • ${protocol.label}")
-    }
-
-    fun disableProxySettings() {
-        sp.edit().putBoolean(KEY_PROXY_ENABLED, false).apply()
-        _uiState.update {
-            it.copy(
-                isProxyEnabled = false,
-                isProxyConnected = false,
-                activeProxyLabel = "",
-                activeDialog = ActiveDialog.None
-            )
-        }
-        viewModelScope.launch {
-            WebViewProxyController.disconnect(appContext)
-        }
-        showToast("🌐 Proxy Disabled")
-    }
-
-    fun testProxySettings(
-        countryMode: ProxyCountryMode,
-        protocol: ProxyProtocol,
-        rawLine: String
-    ) {
-        val clean = rawLine.trim()
-        if (clean.isEmpty()) {
-            _uiState.update { it.copy(proxyTestStatus = "❌ আগে Proxy লিখুন") }
-            return
-        }
-        val sampleRange = _uiState.value.rangeInput.trim().ifEmpty { _uiState.value.selectedRid }
-        val testIso = if (countryMode == ProxyCountryMode.AUTO_CN) {
-            PhoneCountryResolver.resolveCountryIso(sampleRange.ifEmpty { "880" })
-        } else {
-            null
-        }
-        val parsed = ProxyLineParser.parse(clean, protocol, testIso)
-        if (parsed == null) {
-            _uiState.update { it.copy(proxyTestStatus = "❌ সঠিক Proxy ফরম্যাট দিন (host:port:user:pass)") }
-            return
-        }
-        val cnTag = testIso?.uppercase() ?: "MN"
-        _uiState.update {
-            it.copy(
-                isTestingProxy = true,
-                proxyTestStatus = "⏳ Testing ${parsed.protocol.label} ($cnTag)..."
-            )
-        }
-        viewModelScope.launch {
-            when (val res = WebViewProxyController.testProxy(parsed)) {
-                is ProxyTestResult.Success -> {
-                    _uiState.update {
-                        it.copy(
-                            isTestingProxy = false,
-                            proxyTestStatus = "✅ Working • IP: ${res.ip} (${res.countryCode.ifEmpty { cnTag }}) • ${res.latencyMs}ms"
-                        )
-                    }
-                }
-                is ProxyTestResult.Failure -> {
-                    _uiState.update {
-                        it.copy(
-                            isTestingProxy = false,
-                            proxyTestStatus = "❌ Failed: ${res.reason}"
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    private suspend fun connectProxyForNumberIfEnabled(phoneNumber: String) {
-        val state = _uiState.value
-        if (!state.isProxyEnabled || state.proxyRawLine.isBlank()) return
-
-        val countryIso = if (state.proxyCountryMode == ProxyCountryMode.AUTO_CN) {
-            PhoneCountryResolver.resolveCountryIso(phoneNumber)
-        } else {
-            null
-        }
-        val parsed = ProxyLineParser.parse(state.proxyRawLine, state.proxyProtocol, countryIso)
-        if (parsed == null) {
-            showToast("⚠️ Proxy ফরম্যাট সঠিক নয়")
-            return
-        }
-        val cnBadge = countryIso?.uppercase() ?: "MN"
-        _uiState.update {
-            it.copy(resultStatus = "Connecting Proxy ($cnBadge)...")
-        }
-        val res = WebViewProxyController.connect(appContext, parsed)
-        if (res.isSuccess) {
-            val label = "$cnBadge • ${parsed.shortLabel()}"
-            _uiState.update {
-                it.copy(
-                    isProxyConnected = true,
-                    activeProxyLabel = label,
-                    resultStatus = "Number: +$phoneNumber • Proxy ($cnBadge)"
-                )
-            }
-            startUidCookieWatcher()
-            showToast("🛡️ Proxy ON ($cnBadge • ${parsed.protocol.label})")
-        } else {
-            showToast("⚠️ Proxy Connect Failed")
-        }
-    }
-
-    private fun disconnectProxyOnUid(uid: String) {
-        _uiState.update {
-            it.copy(
-                isProxyConnected = false,
-                activeProxyLabel = ""
-            )
-        }
-        viewModelScope.launch {
-            WebViewProxyController.disconnect(appContext)
-        }
-        showToast("🔒 UID $uid পাওয়া গেছে • Proxy OFF")
-    }
-
     private fun startUidCookieWatcher() {
         uidCookieWatcherJob?.cancel()
         uidCookieWatcherJob = viewModelScope.launch {
             while (isActive) {
                 val s = _uiState.value
                 val shouldPoll = s.isFbAutomationFlowActive ||
-                    s.isProxyConnected ||
                     (!s.capturedHasXs && s.capturedUid.isNotEmpty())
                 if (!shouldPoll) break
                 _webCommands.tryEmit(WebCommand.SyncCookiesForUid)
@@ -714,6 +663,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         showToast("✅ ডিফল্ট নাম সক্রিয় করা হয়েছে!")
     }
 
+    fun setAutoCreateGender(gender: String) {
+        val normalized = if (gender.trim().equals("female", ignoreCase = true)) "female" else "male"
+        sp.edit().putString(KEY_AUTO_CREATE_GENDER, normalized).apply()
+        _uiState.update { it.copy(autoCreateGender = normalized) }
+        val label = if (normalized == "female") "👩 Female" else "👨 Male"
+        showToast("Auto Create Gender: $label")
+    }
+
     fun saveMailMod(listText: String, apiKey: String) {
         val cleanList = listText.trim()
         val cleanApi = apiKey.trim()
@@ -753,54 +710,257 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onAutoPpClick() {
+        refreshCustomPpFolderSummary()
         openDialog(ActiveDialog.AutoPpPicker)
+    }
+
+    fun refreshCustomPpFolderSummary() {
+        viewModelScope.launch {
+            val summary = withContext(Dispatchers.IO) {
+                CustomPpFolderManager.getFolderSummary(appContext)
+            }
+            _uiState.update {
+                it.copy(
+                    isCustomPpMode = summary.isCustomMode,
+                    customPpFolderUri = summary.folderUri,
+                    customPpFolderName = summary.folderName,
+                    customPpCount = summary.imageCount,
+                    customPpNextIndex = summary.nextIndex,
+                    customPpPreviewUri = summary.nextPreviewUri
+                )
+            }
+        }
+    }
+
+    fun setCustomPpMode(enabled: Boolean) {
+        CustomPpFolderManager.setCustomModeEnabled(appContext, enabled)
+        _uiState.update { it.copy(isCustomPpMode = enabled) }
+        if (enabled && _uiState.value.customPpFolderUri.isEmpty()) {
+            showToast("Custom Mode ON • Upload PP থেকে ফোল্ডার সিলেক্ট করুন")
+        } else {
+            showToast(if (enabled) "✅ PP Mode: Custom Folder" else "✅ PP Mode: Auto (40,000)")
+        }
+    }
+
+    fun onCustomPpFolderSelected(treeUriString: String) {
+        if (treeUriString.isBlank()) return
+        viewModelScope.launch {
+            val summary = withContext(Dispatchers.IO) {
+                CustomPpFolderManager.saveSelectedFolder(appContext, android.net.Uri.parse(treeUriString))
+                CustomPpFolderManager.getFolderSummary(appContext)
+            }
+            _uiState.update {
+                it.copy(
+                    isCustomPpMode = summary.isCustomMode,
+                    customPpFolderUri = summary.folderUri,
+                    customPpFolderName = summary.folderName,
+                    customPpCount = summary.imageCount,
+                    customPpNextIndex = summary.nextIndex,
+                    customPpPreviewUri = summary.nextPreviewUri
+                )
+            }
+            if (summary.imageCount > 0) {
+                showToast("✅ ফোল্ডার যুক্ত: ${summary.folderName} (${summary.imageCount} টি পিক)")
+            } else {
+                showToast("⚠️ ${summary.folderName} ফোল্ডারে কোনো পিক পাওয়া যায়নি!")
+            }
+        }
+    }
+
+    private fun clearPendingAutoPpReservation() {
+        pendingAutoPpCategory = null
+        pendingAutoPpIndex = null
+        pendingCustomPrevIndex = null
+        pendingCustomModeActive = false
+    }
+
+    private fun rollbackPendingAutoPpReservation() {
+        val wasCustom = pendingCustomModeActive
+        val prevCustomIdx = pendingCustomPrevIndex
+        val cat = pendingAutoPpCategory
+        val idx = pendingAutoPpIndex
+        clearPendingAutoPpReservation()
+
+        if (wasCustom && prevCustomIdx != null) {
+            viewModelScope.launch {
+                withContext(Dispatchers.IO) {
+                    CustomPpFolderManager.restoreRotationIndex(appContext, prevCustomIdx)
+                }
+                refreshCustomPpFolderSummary()
+            }
+        } else if (cat != null && idx != null) {
+            viewModelScope.launch {
+                withContext(Dispatchers.IO) {
+                    ProfilePhotoBank.unmarkLocallyUsed(appContext, cat, idx)
+                    FirebaseManager.releaseUnclaimedPhotoKey(appContext, "${cat.name.lowercase()}_$idx")
+                }
+                _uiState.update { it.copy(autoPpCompletedSeq = it.autoPpCompletedSeq + 1) }
+            }
+        }
+    }
+
+    private fun startAutoPpBackgroundEngine(labelPrefix: String) {
+        autoPpTimeoutJob?.cancel()
+        autoPpHeartbeatJob?.cancel()
+
+        // Ensure Foreground Service & WakeLock remain active while user switches apps
+        try {
+            val svcIntent = android.content.Intent(appContext, com.example.OtpForegroundService::class.java)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                appContext.startForegroundService(svcIntent)
+            } else {
+                appContext.startService(svcIntent)
+            }
+        } catch (_: Exception) {}
+
+        // Background-proof coroutine heartbeat wakes Chromium JS loop even when minimized
+        autoPpHeartbeatJob = viewModelScope.launch {
+            delay(500L)
+            while (isActive && _uiState.value.isAutoPpTabOpen) {
+                _webCommands.tryEmit(WebCommand.EvalAutoPpJs("if(window.autoPpPulse){window.autoPpPulse();}"))
+                delay(450L)
+            }
+        }
+
+        autoPpTimeoutJob = viewModelScope.launch {
+            delay(120_000L)
+            if (_uiState.value.isAutoPpTabOpen) {
+                autoPpHeartbeatJob?.cancel()
+                autoPpHeartbeatJob = null
+                rollbackPendingAutoPpReservation()
+                _uiState.update {
+                    it.copy(
+                        isAutoPpTabOpen = false,
+                        autoPpStatus = "Timeout",
+                        autoPpFilePath = "",
+                        resultStatus = "$labelPrefix: Failed (Timeout)"
+                    )
+                }
+                _webCommands.tryEmit(WebCommand.CloseAutoPpTab)
+                showToast("⚠️ Auto PP Timeout — আবার চেষ্টা করুন")
+            }
+        }
+    }
+
+    fun startAutoPpCustomUpload() {
+        dismissDialog()
+        autoPpTimeoutJob?.cancel()
+        autoPpHeartbeatJob?.cancel()
+        rollbackPendingAutoPpReservation()
+        viewModelScope.launch {
+            val picked = withContext(Dispatchers.IO) {
+                CustomPpFolderManager.nextRotatedUploadFile(appContext)
+            }
+            if (picked == null) {
+                _uiState.update {
+                    it.copy(
+                        isAutoPpTabOpen = false,
+                        autoPpStatus = "No Custom Photos",
+                        autoPpFilePath = "",
+                        resultStatus = "Auto PP: Pick Folder ⚠️"
+                    )
+                }
+                showToast("⚠️ কাস্টম ফোল্ডারে কোনো পিক নেই! Upload PP থেকে ফোল্ডার দিন।")
+                return@launch
+            }
+
+            pendingCustomModeActive = true
+            pendingCustomPrevIndex = picked.chosenIndex
+
+            _uiState.update {
+                it.copy(
+                    isAutoPpTabOpen = true,
+                    autoPpFilePath = picked.file.absolutePath,
+                    customPpCount = picked.totalCount,
+                    customPpNextIndex = picked.nextIndex,
+                    customPpPreviewUri = picked.nextPreviewUri,
+                    autoPpStatus = "Processing...",
+                    resultStatus = "Custom PP (${picked.chosenNumber}/${picked.totalCount})..."
+                )
+            }
+            _webCommands.tryEmit(WebCommand.OpenAutoPpTab(Z.FACEBOOK_PROFILE_DESKTOP_URL))
+            startAutoPpBackgroundEngine("Auto PP")
+            showToast("⏳ Custom PP (${picked.chosenNumber}/${picked.totalCount}): Uploading...")
+        }
     }
 
     fun startAutoPpUpload(category: PpCategory) {
         dismissDialog()
         autoPpTimeoutJob?.cancel()
+        autoPpHeartbeatJob?.cancel()
+        rollbackPendingAutoPpReservation()
+
+        pendingCustomModeActive = false
+        pendingAutoPpCategory = category
+        pendingAutoPpIndex = null
+
+        // Start loading Facebook profile & keeping background engine alive immediately
+        _uiState.update {
+            it.copy(
+                isAutoPpTabOpen = true,
+                autoPpCategory = category,
+                autoPpFilePath = "",
+                autoPpStatus = "Processing...",
+                resultStatus = "Auto PP: Uploading..."
+            )
+        }
+        _webCommands.tryEmit(WebCommand.OpenAutoPpTab(Z.FACEBOOK_PROFILE_DESKTOP_URL))
+        startAutoPpBackgroundEngine("Auto PP")
+        showToast("⏳ Auto PP: Uploading...")
+
         viewModelScope.launch {
-            val (idx, file) = withContext(Dispatchers.IO) {
-                val claimedIdx = ProfilePhotoBank.claimUniqueIndex(appContext, category)
-                val generatedFile = ProfilePhotoBank.generateUploadFile(appContext, category, claimedIdx)
-                claimedIdx to generatedFile
+            val claimedIdx = withContext(Dispatchers.IO) {
+                ProfilePhotoBank.claimUniqueIndex(appContext, category)
             }
-            val alreadyOpen = _uiState.value.isAutoPpTabOpen
+            if (!_uiState.value.isAutoPpTabOpen) {
+                if (claimedIdx >= 0) {
+                    withContext(Dispatchers.IO) {
+                        ProfilePhotoBank.unmarkLocallyUsed(appContext, category, claimedIdx)
+                        FirebaseManager.releaseUnclaimedPhotoKey(appContext, "${category.name.lowercase()}_$claimedIdx")
+                    }
+                }
+                return@launch
+            }
+            if (claimedIdx < 0) {
+                clearPendingAutoPpReservation()
+                closeAutoPpTab()
+                _uiState.update {
+                    it.copy(
+                        autoPpStatus = "Pool Exhausted (40,000)",
+                        resultStatus = "Auto PP: Pool Empty ⚠️"
+                    )
+                }
+                showToast("⚠️ এই ক্যাটাগরির সব 40,000 পিক ব্যবহার হয়ে গেছে!")
+                return@launch
+            }
+            pendingAutoPpIndex = claimedIdx
+            val file = withContext(Dispatchers.IO) {
+                ProfilePhotoBank.generateUploadFile(appContext, category, claimedIdx)
+            }
+            if (!_uiState.value.isAutoPpTabOpen) {
+                rollbackPendingAutoPpReservation()
+                return@launch
+            }
             _uiState.update {
                 it.copy(
-                    isAutoPpTabOpen = true,
-                    autoPpCategory = category,
-                    autoPpPhotoIndex = idx,
-                    autoPpFilePath = file.absolutePath,
-                    autoPpStatus = "Processing...",
-                    resultStatus = "Auto PP: Processing..."
+                    autoPpPhotoIndex = claimedIdx,
+                    autoPpFilePath = file.absolutePath
                 )
             }
-            if (alreadyOpen) {
-                _webCommands.tryEmit(WebCommand.OpenAutoPpTab(Z.FACEBOOK_PROFILE_DESKTOP_URL))
-            }
-            autoPpTimeoutJob = viewModelScope.launch {
-                delay(45_000L)
-                if (_uiState.value.isAutoPpTabOpen) {
-                    _uiState.update {
-                        it.copy(
-                            isAutoPpTabOpen = false,
-                            autoPpStatus = "Timeout",
-                            autoPpFilePath = "",
-                            resultStatus = "Auto PP: Retry (Timeout)"
-                        )
-                    }
-                    _webCommands.tryEmit(WebCommand.CloseAutoPpTab)
-                    showToast("⚠️ Auto PP Timeout — আবার চেষ্টা করুন")
-                }
-            }
-            showToast("⏳ Auto PP: Processing...")
+            _webCommands.tryEmit(
+                WebCommand.EvalAutoPpJs("window.autoPpFileReady = true; if(window.autoPpPulse){window.autoPpPulse();}")
+            )
         }
     }
+
+    fun getCurrentAutoPpFilePath(): String = _uiState.value.autoPpFilePath
 
     fun closeAutoPpTab() {
         autoPpTimeoutJob?.cancel()
         autoPpTimeoutJob = null
+        autoPpHeartbeatJob?.cancel()
+        autoPpHeartbeatJob = null
+        rollbackPendingAutoPpReservation()
         _uiState.update {
             it.copy(
                 isAutoPpTabOpen = false,
@@ -814,7 +974,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun onAutoPpPageFinished(url: String?) {
         if (!_uiState.value.isAutoPpTabOpen) return
         if (url != null && url.contains(Z.FB_DOMAIN)) {
-            _webCommands.tryEmit(WebCommand.EvalAutoPpJs(buildAutoPpAutomationScript()))
+            val isFileReady = _uiState.value.autoPpFilePath.isNotEmpty()
+            _webCommands.tryEmit(WebCommand.EvalAutoPpJs(buildAutoPpAutomationScript(isFileReady)))
         }
     }
 
@@ -825,6 +986,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ) {
                 autoPpTimeoutJob?.cancel()
                 autoPpTimeoutJob = null
+                autoPpHeartbeatJob?.cancel()
+                autoPpHeartbeatJob = null
+                rollbackPendingAutoPpReservation()
                 _uiState.update {
                     it.copy(
                         isAutoPpTabOpen = false,
@@ -841,26 +1005,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     autoPpStatus = "Processing...",
-                    resultStatus = "Auto PP: Processing..."
+                    resultStatus = "Auto PP: Uploading..."
                 )
             }
         }
     }
 
-    fun onAutoPpCompleted() {
+    fun onAutoPpFailed(reason: String) {
+        if (!_uiState.value.isAutoPpTabOpen) return
         autoPpTimeoutJob?.cancel()
         autoPpTimeoutJob = null
+        autoPpHeartbeatJob?.cancel()
+        autoPpHeartbeatJob = null
+        rollbackPendingAutoPpReservation()
         _uiState.update {
             it.copy(
                 isAutoPpTabOpen = false,
+                autoPpStatus = "❌ Upload Failed",
+                autoPpFilePath = "",
+                resultStatus = "Auto PP: Failed ❌ (Retry)"
+            )
+        }
+        _webCommands.tryEmit(WebCommand.CloseAutoPpTab)
+        showToast("⚠️ PP আপলোড ব্যর্থ হয়েছে ($reason) — আবার চেষ্টা করুন")
+    }
+
+    fun onAutoPpCompleted() {
+        if (!_uiState.value.isAutoPpTabOpen) return
+        autoPpTimeoutJob?.cancel()
+        autoPpTimeoutJob = null
+        autoPpHeartbeatJob?.cancel()
+        autoPpHeartbeatJob = null
+        clearPendingAutoPpReservation()
+        _uiState.update {
+            it.copy(
+                isAutoPpTabOpen = false,
+                autoPpCompletedSeq = it.autoPpCompletedSeq + 1,
                 autoPpStatus = "✅ Profile Photo Uploaded & Saved!",
                 autoPpFilePath = "",
                 resultStatus = "Auto PP: Uploaded ✅"
             )
         }
+        refreshCustomPpFolderSummary()
         _webCommands.tryEmit(WebCommand.CloseAutoPpTab)
         _webCommands.tryEmit(WebCommand.ReloadMain)
-        showToast("🎉 Profile Picture Uploaded! Refreshing...")
+        BackgroundPollingEngine.showAutoPpCompletedNotification(
+            appContext,
+            "Profile Picture Uploaded & Saved ✅"
+        )
+        showToast("🎉 Profile Picture Uploaded! ✅")
     }
 
     fun requestAutoPpNativeTap(xRatio: Float, yRatio: Float) {
@@ -948,7 +1141,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         uidCookieWatcherJob = null
         autoPpTimeoutJob?.cancel()
         autoPpTimeoutJob = null
-        WebViewProxyController.disconnectImmediate(appContext)
+        autoPpHeartbeatJob?.cancel()
+        autoPpHeartbeatJob = null
         val nextIdentity = DeviceIdentityManager.rotateIdentity(appContext)
         mobileUserAgent = nextIdentity.userAgent
         val state = _uiState.value
@@ -966,8 +1160,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isAutoPpTabOpen = false,
                 autoPpStatus = "Idle",
                 autoPpFilePath = "",
-                isProxyConnected = false,
-                activeProxyLabel = "",
                 capturedUid = "",
                 capturedCookie = "",
                 capturedHasXs = false,
@@ -1296,7 +1488,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         OtpManager.addNumber(appContext, phoneNumber, rid)
         copyToClipboard(appContext, "FB_NUMBER", phoneNumber, showToast = false)
         viewModelScope.launch {
-            connectProxyForNumberIfEnabled(phoneNumber)
             injectNumberToWebView(phoneNumber)
             startOtpPolling(_uiState.value.rcApiKey, allocatedBaseUrl.ifEmpty { _uiState.value.rcBaseUrl }, phoneNumber)
         }
@@ -1369,7 +1560,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             OtpManager.addNumber(appContext, number, rid)
             copyToClipboard(appContext, "FB_NUMBER", number, showToast = false)
             viewModelScope.launch {
-                connectProxyForNumberIfEnabled(number)
                 injectNumberToWebView(number)
                 startOtpPolling(_uiState.value.rcApiKey, winningBaseUrl, number)
             }
@@ -1474,31 +1664,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun startMailModOtpPolling(email: String, pass: String, rToken: String, cId: String) {
-        stopMailModOtpPolling()
-        val myToken = mailOtpToken.incrementAndGet()
         val dvApiKey = _uiState.value.dongVanApiKey.ifEmpty { Z.DEFAULT_DONGVAN_API_KEY }
-
-        mailOtpJob = viewModelScope.launch {
-            while (isActive && mailOtpToken.get() == myToken) {
-                val code = RcApiClient.fetchDongVanOtp(email, pass, rToken, cId, dvApiKey)
-                if (mailOtpToken.get() != myToken) break
-                if (!code.isNullOrEmpty()) {
-                    _uiState.update { it.copy(otpStatus = "Mail OTP: $code") }
-                    OtpManager.setPendingAutoCopyOtp(appContext, code)
-                    copyToClipboard(appContext, "MAIL_OTP", code, showToast = false)
-                    BackgroundPollingEngine.showOtpNotification(appContext, code, "Email: $email")
-                    stopMailModOtpPolling()
-                    break
-                }
-                delay(4000L)
-            }
-        }
+        BackgroundPollingEngine.startMailModOtpPolling(appContext, email, pass, rToken, cId, dvApiKey)
     }
 
     private fun stopMailModOtpPolling() {
-        mailOtpToken.incrementAndGet()
-        mailOtpJob?.cancel()
-        mailOtpJob = null
+        BackgroundPollingEngine.stopMailModOtpPolling()
     }
 
     fun handleTwoFaKeyExtracted(secretKey: String) {
@@ -1557,7 +1728,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val rows = existingData.trim().split("\n").filter { it.isNotEmpty() }
         for (row in rows) {
             val parts = row.split(",")
-            if (parts.isNotEmpty() && parts[0].trim() == uid) {
+            if (parts.isNotEmpty() && extractCleanUid(parts[0]) == uid) {
                 showToast("⚠️ UID $uid ইতিমধ্যে সেভ করা আছে!")
                 return
             }
@@ -1607,9 +1778,357 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearSheetData() {
-        sp.edit().remove(KEY_SAVED_SHEET).apply()
-        _uiState.update { it.copy(savedSheetData = "") }
+        sp.edit()
+            .remove(KEY_SAVED_SHEET)
+            .remove(KEY_UID_CHECK_STATUSES)
+            .apply()
+        _uiState.update { it.copy(savedSheetData = "", uidCheckStatuses = emptyMap()) }
         showToast("Cleared!")
+    }
+
+    fun extractCleanUid(rawCol: String): String {
+        val stripped = rawCol.trim().replace("\"", "")
+        return Regex("\\d{4,25}").find(stripped)?.value ?: stripped
+    }
+
+    private fun loadUidCheckStatuses(): Map<String, String> {
+        val raw = sp.getString(KEY_UID_CHECK_STATUSES, "") ?: ""
+        if (raw.isBlank()) return emptyMap()
+        return try {
+            val obj = org.json.JSONObject(raw)
+            val map = LinkedHashMap<String, String>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = obj.optString(k)
+                if (k.isNotBlank() && (v == "LIVE" || v == "DEAD")) {
+                    map[k] = v
+                }
+            }
+            map
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    private fun saveUidCheckStatuses(map: Map<String, String>) {
+        try {
+            val obj = org.json.JSONObject()
+            map.forEach { (k, v) -> obj.put(k, v) }
+            sp.edit().putString(KEY_UID_CHECK_STATUSES, obj.toString()).apply()
+        } catch (_: Exception) {}
+    }
+
+    fun startSheetUidCheck() {
+        val rows = _uiState.value.savedSheetData.trim().split("\n").filter { it.isNotBlank() }
+        val uids = rows.mapNotNull { row ->
+            val col0 = row.split(",").firstOrNull().orEmpty()
+            extractCleanUid(col0).takeIf { it.isNotBlank() && it.any(Char::isDigit) }
+        }.distinct()
+
+        if (uids.isEmpty()) {
+            showToast("⚠️ শিটে কোনো UID নেই!")
+            return
+        }
+
+        autoUidCheckCloseJob?.cancel()
+        autoUidCheckCloseJob = viewModelScope.launch {
+            delay(45_000L)
+            if (_uiState.value.isUidCheckTabOpen) {
+                _uiState.update {
+                    it.copy(
+                        isUidCheckTabOpen = false,
+                        uidCheckStatusText = "Check timed out"
+                    )
+                }
+                _webCommands.tryEmit(WebCommand.CloseUidCheckTab)
+                showToast("⚠️ Live Check Timeout — আবার চেষ্টা করুন")
+            }
+        }
+        val alreadyOpen = _uiState.value.isUidCheckTabOpen
+        _uiState.update {
+            it.copy(
+                isUidCheckTabOpen = true,
+                uidCheckSubmittedList = uids,
+                uidCheckLiveCount = 0,
+                uidCheckDeadCount = 0,
+                uidCheckStatusText = "Checking ${uids.size} UIDs..."
+            )
+        }
+        if (alreadyOpen) {
+            _webCommands.tryEmit(WebCommand.OpenUidCheckTab(Z.DONGVAN_CHECK_UID_URL))
+        }
+        showToast("🔍 ${uids.size} টি UID ব্যাকগ্রাউন্ডে চেক হচ্ছে...")
+    }
+
+    fun closeUidCheckTab(reopenSheet: Boolean = false) {
+        autoUidCheckCloseJob?.cancel()
+        autoUidCheckCloseJob = null
+        _uiState.update {
+            it.copy(
+                isUidCheckTabOpen = false,
+                activeDialog = if (reopenSheet) ActiveDialog.SheetPreview else it.activeDialog
+            )
+        }
+        _webCommands.tryEmit(WebCommand.CloseUidCheckTab)
+    }
+
+    fun onUidCheckPageFinished(url: String?) {
+        if (!_uiState.value.isUidCheckTabOpen) return
+        if (!url.isNullOrBlank() && url != "about:blank") {
+            val uids = _uiState.value.uidCheckSubmittedList
+            if (uids.isNotEmpty()) {
+                _webCommands.tryEmit(WebCommand.EvalUidCheckJs(buildUidCheckAutomationScript(uids)))
+            }
+        }
+    }
+
+    fun onUidCheckProgress(statusText: String) {
+        if (_uiState.value.isUidCheckTabOpen && statusText.isNotBlank()) {
+            _uiState.update { it.copy(uidCheckStatusText = statusText) }
+        }
+    }
+
+    fun onUidCheckResultsUpdated(liveRaw: String, deadRaw: String, isFinished: Boolean) {
+        if (!_uiState.value.isUidCheckTabOpen) return
+        val uidMatcher = Pattern.compile("\\b(\\d{4,25})\\b")
+
+        fun parseUidSet(raw: String): Set<String> {
+            val out = LinkedHashSet<String>()
+            val m = uidMatcher.matcher(raw)
+            while (m.find()) {
+                m.group(1)?.let { out.add(it) }
+            }
+            return out
+        }
+
+        val liveSet = parseUidSet(liveRaw)
+        val deadSet = parseUidSet(deadRaw)
+
+        if (liveSet.isNotEmpty() || deadSet.isNotEmpty()) {
+            val merged = LinkedHashMap(_uiState.value.uidCheckStatuses)
+            liveSet.forEach { merged[it] = "LIVE" }
+            deadSet.forEach { merged[it] = "DEAD" }
+            saveUidCheckStatuses(merged)
+            _uiState.update {
+                it.copy(
+                    uidCheckStatuses = merged,
+                    uidCheckLiveCount = liveSet.size,
+                    uidCheckDeadCount = deadSet.size,
+                    uidCheckStatusText = if (isFinished) {
+                        "✅ Done: ${liveSet.size} Live ✅ • ${deadSet.size} Dead ❌"
+                    } else {
+                        "Checking... ✅ ${liveSet.size} | ❌ ${deadSet.size}"
+                    }
+                )
+            }
+        } else if (isFinished) {
+            _uiState.update { it.copy(uidCheckStatusText = "Completed (0 matched)") }
+        }
+
+        if (isFinished && (liveSet.isNotEmpty() || deadSet.isNotEmpty())) {
+            autoUidCheckCloseJob?.cancel()
+            autoUidCheckCloseJob = viewModelScope.launch {
+                delay(500L)
+                if (_uiState.value.isUidCheckTabOpen) {
+                    closeUidCheckTab(reopenSheet = false)
+                    showToast("✅ Check Done: ${liveSet.size} Live ✅ | ${deadSet.size} Dead ❌")
+                }
+            }
+        }
+    }
+
+    private fun buildUidCheckAutomationScript(uids: List<String>): String {
+        val joinedUids = org.json.JSONObject.quote(uids.joinToString("\n"))
+        val totalUids = uids.size
+        return """
+            (function() {
+                try {
+                    Object.defineProperty(document, 'hidden', { get: function() { return false; }, configurable: true });
+                    Object.defineProperty(document, 'visibilityState', { get: function() { return 'visible'; }, configurable: true });
+                    document.hasFocus = function() { return true; };
+                } catch (e) {}
+
+                if (window.rcUidCheckerRunning) return;
+                window.rcUidCheckerRunning = true;
+
+                var uidPayload = $joinedUids;
+                var totalExpected = $totalUids;
+                var submitted = false;
+                var clickedCheck = false;
+                var checkClickTime = 0;
+                var lastSig = '';
+                var stableTicks = 0;
+                var finishedReported = false;
+
+                function reportStatus(msg) {
+                    if (window.UidCheckBridge && typeof window.UidCheckBridge.onStatus === 'function') {
+                        window.UidCheckBridge.onStatus(msg);
+                    }
+                }
+
+                function reportResults(liveStr, deadStr, isDone) {
+                    if (window.UidCheckBridge && typeof window.UidCheckBridge.onResults === 'function') {
+                        window.UidCheckBridge.onResults(liveStr, deadStr, !!isDone);
+                    }
+                }
+
+                function setNativeVal(el, val) {
+                    var proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+                    var setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set || Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')?.set;
+                    if (setter) setter.call(el, val); else el.value = val;
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                    el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+                }
+
+                function getVisibleTextareas() {
+                    var list = Array.prototype.slice.call(document.querySelectorAll('textarea'));
+                    var vis = list.filter(function(el) {
+                        var r = el.getBoundingClientRect();
+                        return r.width > 40 && r.height > 20;
+                    });
+                    vis.sort(function(a, b) {
+                        return a.getBoundingClientRect().top - b.getBoundingClientRect().top;
+                    });
+                    return vis;
+                }
+
+                function findCloneTextarea(vis) {
+                    for (var i = 0; i < vis.length; i++) {
+                        var id = (vis[i].id || '').toLowerCase();
+                        var name = (vis[i].name || '').toLowerCase();
+                        var ph = (vis[i].placeholder || '').toLowerCase();
+                        if ((id.indexOf('clone') !== -1 || name.indexOf('clone') !== -1 || id.indexOf('input') !== -1 || id.indexOf('list') !== -1 || ph.indexOf('uid') !== -1) && !vis[i].readOnly) {
+                            return vis[i];
+                        }
+                    }
+                    for (var j = 0; j < vis.length; j++) {
+                        if (!vis[j].readOnly && !vis[j].disabled) return vis[j];
+                    }
+                    return vis[0] || null;
+                }
+
+                function findResultBoxes(vis) {
+                    var liveBox = null;
+                    var dieBox = null;
+                    var all = document.querySelectorAll('textarea, pre, div[id*="live"], div[id*="die"], div[id*="dead"], #list_live, #list_die');
+                    for (var i = 0; i < all.length; i++) {
+                        var el = all[i];
+                        var tag = (el.tagName || '').toLowerCase();
+                        var key = ((el.id || '') + ' ' + (el.name || '') + ' ' + (el.className || '')).toLowerCase();
+                        if (!liveBox && (key.indexOf('live') !== -1) && (tag === 'textarea' || tag === 'pre' || el.innerText !== undefined)) {
+                            if (el.getBoundingClientRect().height >= 35) liveBox = el;
+                        }
+                        if (!dieBox && (key.indexOf('die') !== -1 || key.indexOf('dead') !== -1) && (tag === 'textarea' || tag === 'pre' || el.innerText !== undefined)) {
+                            if (el.getBoundingClientRect().height >= 20) dieBox = el;
+                        }
+                    }
+                    if (!liveBox && vis.length >= 2) liveBox = vis[1];
+                    if (!dieBox && vis.length >= 3) dieBox = vis[2];
+                    return { liveBox: liveBox, dieBox: dieBox };
+                }
+
+                function extractBoxText(el) {
+                    if (!el) return '';
+                    return (el.value !== undefined && el.value !== null) ? String(el.value) : String(el.innerText || el.textContent || '');
+                }
+
+                function countUniqueUids(txt) {
+                    var matches = txt.match(/\b\d{4,25}\b/g);
+                    if (!matches) return [];
+                    var seen = {};
+                    var out = [];
+                    for (var i = 0; i < matches.length; i++) {
+                        if (!seen[matches[i]]) {
+                            seen[matches[i]] = true;
+                            out.push(matches[i]);
+                        }
+                    }
+                    return out;
+                }
+
+                function findCheckButton() {
+                    var btns = document.querySelectorAll('button, input[type="button"], input[type="submit"], a.btn, div[role="button"]');
+                    for (var i = 0; i < btns.length; i++) {
+                        var b = btns[i];
+                        var r = b.getBoundingClientRect();
+                        if (r.width <= 0 || r.height <= 0) continue;
+                        var txt = (b.innerText || b.value || b.textContent || '').trim();
+                        if (/check\s*live/i.test(txt)) return b;
+                    }
+                    for (var j = 0; j < btns.length; j++) {
+                        var b2 = btns[j];
+                        var r2 = b2.getBoundingClientRect();
+                        if (r2.width <= 0 || r2.height <= 0) continue;
+                        var txt2 = (b2.innerText || b2.value || b2.textContent || '').trim();
+                        if (/^check$/i.test(txt2)) return b2;
+                    }
+                    return null;
+                }
+
+                var loopTimer = setInterval(function() {
+                    if (finishedReported) {
+                        clearInterval(loopTimer);
+                        return;
+                    }
+                    var vis = getVisibleTextareas();
+                    if (!submitted) {
+                        var cloneBox = findCloneTextarea(vis);
+                        if (cloneBox) {
+                            submitted = true;
+                            setNativeVal(cloneBox, uidPayload);
+                            reportStatus('Pasted ' + totalExpected + ' UIDs • Starting Check...');
+                            setTimeout(function() {
+                                var btn = findCheckButton();
+                                if (btn) {
+                                    clickedCheck = true;
+                                    checkClickTime = Date.now();
+                                    btn.click();
+                                    reportStatus('Checking ' + totalExpected + ' UIDs on DongVan...');
+                                }
+                            }, 450);
+                        }
+                        return;
+                    }
+
+                    if (!clickedCheck) {
+                        var btnRetry = findCheckButton();
+                        if (btnRetry && !btnRetry.disabled) {
+                            clickedCheck = true;
+                            checkClickTime = Date.now();
+                            btnRetry.click();
+                            reportStatus('Checking ' + totalExpected + ' UIDs on DongVan...');
+                        }
+                        return;
+                    }
+
+                    var boxes = findResultBoxes(vis);
+                    var liveUids = countUniqueUids(extractBoxText(boxes.liveBox));
+                    var deadUids = countUniqueUids(extractBoxText(boxes.dieBox));
+                    var totalFound = liveUids.length + deadUids.length;
+                    var sig = liveUids.join(',') + '|' + deadUids.join(',');
+
+                    if (sig !== lastSig) {
+                        lastSig = sig;
+                        stableTicks = 0;
+                        reportResults(liveUids.join(','), deadUids.join(','), false);
+                    } else if (totalFound > 0) {
+                        stableTicks++;
+                    }
+
+                    var activeBtn = findCheckButton();
+                    var btnBusy = activeBtn && (activeBtn.disabled || /loading|checking|waiting|\.\.\./i.test((activeBtn.innerText || activeBtn.textContent || '')));
+
+                    if ((totalFound >= totalExpected && totalExpected > 0) ||
+                        (totalFound > 0 && !btnBusy && stableTicks >= 7 && (Date.now() - checkClickTime) > 2500)) {
+                        finishedReported = true;
+                        reportResults(liveUids.join(','), deadUids.join(','), true);
+                        clearInterval(loopTimer);
+                    }
+                }, 350);
+            })();
+        """.trimIndent()
     }
 
     fun exportSheetCsv() {
@@ -1668,27 +2187,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _webCommands.tryEmit(WebCommand.EvalTwoFaJs(buildTwoFaAutomationScript()))
     }
 
-    private fun buildAutoPpAutomationScript(): String {
+    private fun buildAutoPpAutomationScript(isFileReady: Boolean = true): String {
+        val initialReady = if (isFileReady) "true" else "false"
         return """
             (function() {
-                if (window.autoPpRunnerActive) return;
+                // Keep page visibility spoofed active so React / timers never freeze when app is backgrounded
+                try {
+                    Object.defineProperty(document, 'hidden', { get: function() { return false; }, configurable: true });
+                    Object.defineProperty(document, 'visibilityState', { get: function() { return 'visible'; }, configurable: true });
+                    document.hasFocus = function() { return true; };
+                } catch (e) {}
+
+                window.autoPpFileReady = $initialReady || !!window.autoPpFileReady;
+
+                if (window.autoPpRunnerActive) {
+                    if (typeof window.autoPpPulse === 'function') window.autoPpPulse();
+                    return;
+                }
                 window.autoPpRunnerActive = true;
 
+                var startMs = Date.now();
                 var step = {
                     clickedAvatar: false,
-                    avatarTryTicks: 0,
+                    avatarTryAt: 0,
                     avatarRetries: 0,
                     clickedChoose: false,
-                    chooseTryTicks: 0,
+                    chooseTryAt: 0,
                     chooseRetries: 0,
                     triggeredUpload: false,
-                    uploadTryTicks: 0,
+                    uploadTryAt: 0,
                     uploadRetries: 0,
-                    saveSeenTicks: 0,
+                    fileChosenAt: 0,
+                    saveSeenAt: 0,
                     clickedSave: false,
-                    saveWaitTicks: 0,
-                    done: false,
-                    ticks: 0
+                    saveWaitAt: 0,
+                    saveRetries: 0,
+                    dialogClosedCount: 0,
+                    done: false
                 };
 
                 function report(msg) {
@@ -1697,38 +2232,269 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
+                function failUpload(reason) {
+                    if (step.done) return;
+                    step.done = true;
+                    if (window.AutoPpBridge && typeof window.AutoPpBridge.onFailed === 'function') {
+                        window.AutoPpBridge.onFailed(reason || 'Upload failed');
+                    }
+                }
+
                 function getBtnText(el) {
-                    return (el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || '').trim();
+                    if (!el) return '';
+                    var direct = (el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || '').trim();
+                    if (direct) return direct;
+                    var childAria = el.querySelector ? el.querySelector('[aria-label]') : null;
+                    return childAria ? (childAria.getAttribute('aria-label') || '').trim() : '';
+                }
+
+                function getElAria(el) {
+                    if (!el) return '';
+                    var own = (el.getAttribute('aria-label') || '').trim();
+                    var child = el.querySelector ? el.querySelector('[aria-label]') : null;
+                    var childTxt = child ? (child.getAttribute('aria-label') || '').trim() : '';
+                    return (own + ' ' + childTxt).trim();
                 }
 
                 function isVisible(el) {
                     if (!el) return false;
+                    try {
+                        var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+                        if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) return false;
+                    } catch (e) {}
                     var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-                    return (el.offsetWidth > 0 && el.offsetHeight > 0) || (rect && rect.width > 0 && rect.height > 0);
+                    return !!(rect && rect.width > 0 && rect.height > 0);
                 }
 
                 function isEnabled(el) {
                     return el && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
                 }
 
-                function tapElement(el) {
-                    try { el.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (e) {}
-                    var rect = el.getBoundingClientRect();
-                    var vv = window.visualViewport;
-                    var xRatio, yRatio;
-                    if (vv && vv.width > 0 && vv.height > 0) {
-                        xRatio = (rect.left + rect.width / 2 - vv.offsetLeft) / vv.width;
-                        yRatio = (rect.top + rect.height / 2 - vv.offsetTop) / vv.height;
-                    } else {
-                        xRatio = (rect.left + rect.width / 2) / (window.innerWidth || 1);
-                        yRatio = (rect.top + rect.height / 2) / (window.innerHeight || 1);
+                function dispatchDomClick(el) {
+                    if (!el) return;
+                    try {
+                        var rect = el.getBoundingClientRect();
+                        var cx = rect.left + rect.width / 2;
+                        var cy = rect.top + rect.height / 2;
+                        var opts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy };
+                        if (typeof PointerEvent === 'function') {
+                            el.dispatchEvent(new PointerEvent('pointerdown', opts));
+                        }
+                        el.dispatchEvent(new MouseEvent('mousedown', opts));
+                        if (typeof PointerEvent === 'function') {
+                            el.dispatchEvent(new PointerEvent('pointerup', opts));
+                        }
+                        el.dispatchEvent(new MouseEvent('mouseup', opts));
+                    } catch (e) {}
+                    try { el.click(); } catch (e) {}
+                }
+
+                function tapElement(el, preferNativeTap) {
+                    if (!el) return;
+                    try {
+                        var preRect = el.getBoundingClientRect();
+                        var preVh = window.innerHeight || document.documentElement.clientHeight || 800;
+                        if (preRect.top < 10 || preRect.bottom > preVh - 10) {
+                            el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+                        }
+                    } catch (e) {}
+                    if (preferNativeTap && window.AutoPpBridge && typeof window.AutoPpBridge.tapAtRatio === 'function') {
+                        var rect = el.getBoundingClientRect();
+                        var vv = window.visualViewport;
+                        var vLeft = vv ? vv.pageLeft : window.scrollX;
+                        var vTop = vv ? vv.pageTop : window.scrollY;
+                        var vw = vv ? vv.width : (window.innerWidth || document.documentElement.clientWidth || 1);
+                        var vh = vv ? vv.height : (window.innerHeight || document.documentElement.clientHeight || 1);
+                        var docX = rect.left + window.scrollX + rect.width / 2;
+                        var docY = rect.top + window.scrollY + rect.height / 2;
+                        var xRatio = (docX - vLeft) / vw;
+                        var yRatio = (docY - vTop) / vh;
+                        if (xRatio > 0.01 && xRatio < 0.99 && yRatio > 0.01 && yRatio < 0.99) {
+                            window.AutoPpBridge.tapAtRatio(xRatio, yRatio);
+                            return;
+                        }
                     }
-                    if (window.AutoPpBridge && typeof window.AutoPpBridge.tapAtRatio === 'function' &&
-                        xRatio > 0.01 && xRatio < 0.99 && yRatio > 0.01 && yRatio < 0.99) {
-                        window.AutoPpBridge.tapAtRatio(xRatio, yRatio);
-                    } else {
-                        el.click();
+                    dispatchDomClick(el);
+                }
+
+                // Multilingual Save patterns (all 54 Facebook locales)
+                var SAVE_RE = /^(Save|Save photo|Save picture|Save changes|Done|সেভ করুন|সংরক্ষণ করুন|সেভ|পরিবর্তন সেভ করুন|সম্পন্ন|सहेजें|सेव करें|बदलाव सहेजें|Simpan|Simpan foto|Selesai|حفظ|حفظ الصورة|حفظ التغييرات|Guardar|Guardar foto|Listo|Enregistrer|Enregistrer la photo|Terminé|Salvar|Salvar foto|Concluir|Speichern|Foto speichern|Fertig|Salva|Salva foto|Fine|Kaydet|Fotoğrafı kaydet|Bitti|Lưu|Lưu ảnh|Xong|บันทึก|บันทึกรูปภาพ|เสร็จสิ้น|Simpan gambar|I-save|I-save ang larawan|Tapos na|Сохранить|Сохранить фото|Готово|Зберегти|Зберегти світлину|মহفوظ|محفوظ کریں|تصویر محفوظ کریں|ذخیره|ذخیره عکس|बचत गर्नुहोस्|फोटो बचत गर्नुहोस्|सुरक्षित करा|சேமி|படத்தைச் சேமி|సేవ్ చేయి|ફોટો સાચવો|સાચવો|ਰੱਖਿਅਤ ਕਰੋ|ಫೋಟೋ ಉಳಿಸಿ|ಉಳಿಸಿ|സംരക്ഷിക്കുക|සුරකින්න|သိမ်းဆည်းရန်|រក្សាទុក|保存|儲存|儲存相片|完成|保存する|저장|사진 저장|Zapisz|Zapisz zdjęcie|Opslaan|Foto opslaan|Spara|Lagre|Gem|Tallenna|Uložit|Mentés|Salvează|Αποθήκευση|שמור|Hifadhi|Ajiye|አስቀምጥ|Stoor)$/i;
+
+                // Multilingual Upload Photo patterns (matches optional '+' prefix & all 54 locales)
+                var UPLOAD_RE = /(upload(\s+a)?\s*(photo|picture)|upload from device|^\+?\s*upload$|ছবি আপলোড|ফটো আপলোড|ডিভাইস থেকে আপলোড|फ़ोटो अपलोड|तस्वीर अपलोड|unggah foto|muat naik foto|تحميل صورة|تحميل الصورة|subir foto|cargar foto|importer une photo|ajouter une photo|télécharger une photo|carregar foto|enviar foto|foto hochladen|bild hochladen|carica foto|fotoğraf yükle|tải ảnh lên|อัปโหลดรูป|อัปโหลดภาพ|mag-upload ng larawan|загрузить фото|завантажити світлину|завантажити фото|تصویر اپ لوڈ|بارگذاری عکس|آپلود عکس|फोटो अपलोड|புகைப்படத்தைப் பதிவேற்றவும்|புகைப்படம் பதிவேற்று|ఫోటోను అప్‌లోడ్|ફોટો અપલોડ|ਫੋਟੋ ਅੱਪਲੋਡ|ಫೋಟೋ ಅಪ್‌ಲೋಡ್|ഫോട്ടോ അപ്‌ലോಡ್|ඡායාරූපය උඩුගත|ဓာတ်ပုံတင်|ផ្ទុករូបភាពឡើង|上传照片|上傳相片|上載相片|写真をアップロード|사진 업로드|prześlij zdjęcie|dodaj zdjęcie|foto uploaden|ladda upp foto|last opp bilde|upload billede|overfør billede|lataa kuva|nahrát fotku|nahrát fotografii|fénykép feltöltése|încarcă o fotografie|μεταφόρτωση φωτογραφίας|העלאת תמונה|pakia picha|loda hoto|ፎቶ ስቀል|laai foto op)/i;
+
+                // Multilingual Choose Profile Picture patterns (all 54 Facebook locales)
+                var CHOOSE_PP_RE = /(Choose profile picture|Select profile picture|Update profile picture|Add profile picture|Add a profile picture|Change profile picture|Edit profile picture|Choose from photos|Select photo|প্রোফাইল ছবি বাছাই করুন|প্রোফাইল ছবি বেছে নিন|প্রোফাইল ছবি পরিবর্তন করুন|প্রোফাইল ছবি আপডেট করুন|প্রোফাইল ছবি যোগ করুন|প্রোফাইল পিকচার পরিবর্তন করুন|प्रोफ़ाइल फ़ोटो चुनें|प्रोफ़ाइल फ़ोटो अपडेट करें|प्रोफ़ाइल चित्र बदलें|Pilih foto profil|Pilih gambar profil|Kemas kini gambar profil|اختيار صورة الملف الشخصي|اختر صورة الملف الشخصي|تحديث صورة الملف الشخصي|Elegir foto de perfil|Cambiar foto de perfil|Actualizar foto de perfil|Choisir une photo de profil|Mettre à jour la photo de profil|Selecionar foto do perfil|Escolher foto do perfil|Atualizar foto do perfil|Profilbild auswählen|Profilbild ändern|Profilbild aktualisieren|Scegli immagine del profilo|Seleziona immagine del profilo|Profil fotoğrafı seç|Profil fotoğrafını güncelle|Chọn ảnh đại diện|Cập nhật ảnh đại diện|เลือกรูปโปรไฟล์|อัปเดตรูปโปรไฟล์|Pumili ng larawan sa profile|Выбрать фото профиля|Обновить фото профиля|Вибрати світлину профілю|Оновити світлину профілю|پروفائل تصویر منتخب کریں|پروفائل تصویر تبدیل کریں|انتخاب تصویر پروفایل|به‌روزرسانی تصویر پروفایل|प्रोफाइल तस्बिर छान्नुहोस्|प्रोफाइल फोटो निवडा|சுயவிவரப் படத்தைத் தேர்ந்தெடு|ప్రొఫైల్ చిత్రాన్ని ఎంచుకోండి|પ્રોફાઇલ ચિત્ર પસંદ કરો|ਪ੍ਰੋફਾਈਲ ਤਸਵੀਰ ਚੁਣੋ|ಪ್ರೊಫೈల్ ಚಿತ್ರ ಆಯ್ಕೆಮಾಡಿ|പ്രൊఫൈൽ ചിത്രം തിരഞ്ഞെടുക്കുക|පැතිකඩ පින්තූරය තෝරන්න|ပရိုဖိုင်ပုံ ရွေးချယ်ရန်|ជ្រើសរើសរូបភាពប្រវត្តិរូប|选择头像|更換大頭貼照|選擇大頭貼照|プロフィール写真を選択|프로필 사진 선택|Wybierz zdjęcie profilowe|Profielfoto kiezen|Välj profilbild|Velg profilbilde|Vælg profilbillede|Valitse profiilikuva|Vybrat profilový obrázek|Profilkép kiválasztása|Alege poza de profil|Επιλογή φωτογραφίας προφίλ|בחר תמונת פרופיל|Chagua picha ya wasifu|Zaɓi hoton bayanan martaba|የመገለጫ ፎቶ ይምረጡ|Kies profielfoto)/i;
+
+                var VIEW_SKIP_RE = /(see profile|view profile|প্রোফাইল ছবি দেখুন|देखें|lihat foto|عرض صورة|ver foto|voir la photo|ansehen|visualizar|vedi|gör|xem|ดู|tingnan|посмотреть|переглянути|دیکھیں|مشاهده|हेर्नुहोस्|पहा|பார்|చూడు|જુઓ|ਵੇਖੋ|ನೋಡಿ|കാണുക|බලන්න|ကြည့်|មើល|查看|檢視|見る|보기|zobacz|bekijk|visa|se profilbilde|se profilbillede|näytä|zobrazit|megtekintés|vezi|προβολή|הצג|tazama|duba|ተመልከት|bekyk)/i;
+
+                var CLOSE_OR_CANCEL_RE = /^(close|cancel|skip|back|not now|বাতিল|বন্ধ করুন|রদ|रद्द|batal|tutup|إلغاء|إغلاق|cancelar|cerrar|annuler|fermer|abbrechen|schließen|annulla|chiudi|iptal|kapat|hủy|đóng|ยกเลิก|ปิด|kanselahin|отмена|закрыть|скасувати|منسوخ|لغو|रद्द गर्नुहोस्|ரத்து|రద్దు|રદ કરો|ਰੱਦ ਕਰੋ|ರದ್ದು|റദ്ദാക്കുക|අවලංගු|ပယ်ဖျက်|បោះបង់|取消|關閉|关闭|キャンセル|閉じる|취소|닫기|anuluj|annuleren|avbryt|lukk|annuller|peruuta|zrušit|mégse|anulare|άκυρο|ביטול|ghairi|soke|ሰርዝ|kanselleer)$/i;
+
+                var COVER_SKIP_RE = /(cover photo|cover picture|add cover|edit cover|কভার ছবি|কভার ফটো|कवर फ़ोटो)/i;
+                var UPLOAD_SKIP_RE = /(use avatar|create avatar|add frame|suggested photos|take photo|অ্যাভাটার|ফ্রেম)/i;
+
+                var AVATAR_ARIA_RE = /(profile picture|profile photo|update profile|add a profile|add profile|change profile|edit profile|profile avatar|profile image|প্রোফাইল ছবি|প্রোফাইল পিকচার|प्रोफ़ाइल फ़ोटो|प्रोफ़ाइल चित्र|foto profil|gambar profil|صورة الملف الشخصي|foto del perfil|foto de perfil|photo de profil|profilbild|immagine del profilo|profil fotoğrafı|ảnh đại diện|รูปโปรไฟล์|larawan sa profile|фото профиля|світлина профілю|پروفائل تصویر|تصویر پروفایل|प्रोफाइल तस्बिर|प्रोफाइल फोटो|சுயவிவரப் படம்|ప్రొఫైల్ చిత్రం|પ્રોફાઇલ ચિત્ર|ਪ੍ਰੋਫਾਈਲ ਤਸਵੀਰ|ಪ್ರೊફೈಲ್ ಚಿತ್ರ|പ്രൊഫൈൽ ചിത്രം|පැතිකඩ පින්තූරය|ပရိုဖိုင်ပုံ|រូបភាពប្រវត្តិរូប|头像|大頭貼|プロフィール写真|프로필 사진|zdjęcie profilowe|profielfoto|profilbilde|profilbillede|profiilikuva|profilový obrázek|profilkép|poză de profil|φωτογραφία προφίλ|תמונת פרופיל|picha ya wasifu|hoton bayanan martaba|የመገለጫ ፎቶ)/i;
+
+                var UPLOAD_ERROR_RE = /(something went wrong|couldn't upload|could not upload|unable to upload|error uploading|try again|invalid photo|আপলোড করা যায়নি|সমস্যা হয়েছে|ব্যর্থ|त्रुटि)/i;
+
+                function isPrimaryAccentBtn(el) {
+                    try {
+                        var cs = window.getComputedStyle(el);
+                        var bg = cs ? cs.backgroundColor : '';
+                        var m = bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/i);
+                        if (m) {
+                            var r = parseInt(m[1], 10), g = parseInt(m[2], 10), b = parseInt(m[3], 10);
+                            if (b > 170 && b > r + 40) return true;
+                        }
+                    } catch (e) {}
+                    return false;
+                }
+
+                function dialogHasPreviewImage(dialog) {
+                    if (!dialog) return false;
+                    if (dialog.querySelector('img[src^="blob:"], img[src^="data:"], canvas, [role="slider"], input[type="range"]')) return true;
+                    var imgs = dialog.querySelectorAll('img');
+                    for (var i = 0; i < imgs.length; i++) {
+                        var r = imgs[i].getBoundingClientRect();
+                        if (r.width >= 120 && r.height >= 120) return true;
                     }
+                    return false;
+                }
+
+                function getVisibleDialogs() {
+                    var all = document.querySelectorAll('div[role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+                    var out = [];
+                    for (var i = 0; i < all.length; i++) {
+                        var d = all[i];
+                        if (!isVisible(d)) continue;
+                        var r = d.getBoundingClientRect();
+                        if (r.width >= 180 && r.height >= 100) {
+                            out.push(d);
+                        }
+                    }
+                    return out;
+                }
+
+                function isPpDialog(d) {
+                    if (!d) return false;
+                    if (d.querySelector('input[type="file"]')) return true;
+                    if (dialogHasPreviewImage(d)) return true;
+                    var btns = d.querySelectorAll('div[role="button"], button, label, h1, h2, [role="heading"]');
+                    for (var i = 0; i < btns.length; i++) {
+                        var t = getBtnText(btns[i]);
+                        if (!t) continue;
+                        if (UPLOAD_RE.test(t) || SAVE_RE.test(t) || CHOOSE_PP_RE.test(t)) return true;
+                    }
+                    return false;
+                }
+
+                function findPpDialog(dialogs) {
+                    for (var i = dialogs.length - 1; i >= 0; i--) {
+                        if (isPpDialog(dialogs[i])) return dialogs[i];
+                    }
+                    return null;
+                }
+
+                function findSaveButtonStructural(dialog) {
+                    if (!dialog) return null;
+                    var dRect = dialog.getBoundingClientRect();
+                    var btns = dialog.querySelectorAll('div[role="button"], button');
+                    var bestPrimary = null;
+                    var bestBottom = null;
+                    var bestScore = -1;
+                    for (var i = 0; i < btns.length; i++) {
+                        var b = btns[i];
+                        if (!isVisible(b) || !isEnabled(b)) continue;
+                        var txt = getBtnText(b);
+                        if (CLOSE_OR_CANCEL_RE.test(txt)) continue;
+                        if (SAVE_RE.test(txt)) return b;
+                        var r = b.getBoundingClientRect();
+                        if (r.width < 56 || r.height < 28) continue;
+                        if (r.top >= dRect.top + dRect.height * 0.62) {
+                            var score = (isPrimaryAccentBtn(b) ? 1000 : 0) + r.top + r.left;
+                            if (isPrimaryAccentBtn(b)) {
+                                if (score > bestScore) { bestScore = score; bestPrimary = b; }
+                            } else if (!bestBottom || r.left > bestBottom.getBoundingClientRect().left) {
+                                bestBottom = b;
+                            }
+                        }
+                    }
+                    return bestPrimary || bestBottom;
+                }
+
+                function findUploadButtonStructural(dialog) {
+                    if (!dialog) return null;
+                    var dRect = dialog.getBoundingClientRect();
+                    var btns = dialog.querySelectorAll('div[role="button"], button, label, a[role="button"]');
+                    var candidates = [];
+                    for (var i = 0; i < btns.length; i++) {
+                        var b = btns[i];
+                        if (!isVisible(b) || !isEnabled(b)) continue;
+                        var txt = getBtnText(b);
+                        if (CLOSE_OR_CANCEL_RE.test(txt) || UPLOAD_SKIP_RE.test(txt)) continue;
+                        var r = b.getBoundingClientRect();
+                        if (r.width <= 48 && r.height <= 48 && r.top < dRect.top + 80) continue;
+                        if (r.width >= 80 && r.height >= 28 && r.top < dRect.bottom - 20) {
+                            if (UPLOAD_RE.test(txt)) return b;
+                            if (isPrimaryAccentBtn(b) || b.querySelector('i, svg')) {
+                                candidates.push({ el: b, primary: isPrimaryAccentBtn(b), top: r.top });
+                            }
+                        }
+                    }
+                    if (candidates.length > 0) {
+                        candidates.sort(function(a, b) {
+                            if (a.primary !== b.primary) return a.primary ? -1 : 1;
+                            return a.top - b.top;
+                        });
+                        return candidates[0].el;
+                    }
+                    return null;
+                }
+
+                function findAvatarStructural() {
+                    var btns = document.querySelectorAll('[role="main"] [role="button"], [role="main"] button, [role="main"] a[href*="profile"], [role="main"] [aria-label]');
+                    if (!btns || btns.length === 0) {
+                        btns = document.querySelectorAll('[role="button"], button, a[href*="profile"], [aria-label]');
+                    }
+                    var best = null;
+                    var bestScore = -9999;
+                    var vw = window.innerWidth || document.documentElement.clientWidth || 1000;
+                    for (var i = 0; i < btns.length; i++) {
+                        var el = btns[i];
+                        if (!isVisible(el)) continue;
+                        var aria = getElAria(el);
+                        if (COVER_SKIP_RE.test(aria)) continue;
+                        var r = el.getBoundingClientRect();
+                        if (r.top < 45 || r.top > 1050) continue;
+                        if (AVATAR_ARIA_RE.test(aria)) {
+                            if (r.width >= 28 && r.width <= 250 && r.height >= 28 && r.height <= 250) {
+                                var ariaScore = 1000 + (r.width >= 90 ? 200 : 0) - r.top;
+                                if (ariaScore > bestScore) {
+                                    bestScore = ariaScore;
+                                    best = el;
+                                }
+                                continue;
+                            }
+                        }
+                        if (r.width >= 96 && r.width <= 230 && r.height >= 96 && r.height <= 230) {
+                            if (el.querySelector('svg, image, img')) {
+                                var bigScore = 600 - r.top;
+                                if (bigScore > bestScore) {
+                                    bestScore = bigScore;
+                                    best = el;
+                                }
+                            }
+                        } else if (r.width >= 30 && r.width <= 60 && r.height >= 30 && r.height <= 60 && r.top >= 120 && r.top <= 620 && r.left < vw * 0.65) {
+                            if (el.querySelector('i, svg')) {
+                                var camScore = 300 - r.top;
+                                if (camScore > bestScore) {
+                                    bestScore = camScore;
+                                    best = el;
+                                }
+                            }
+                        }
+                    }
+                    return best;
                 }
 
                 var isRunningStep = false;
@@ -1736,53 +2502,76 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (step.done || isRunningStep) return;
                     isRunningStep = true;
                     try {
-                        step.ticks++;
+                        var now = Date.now();
 
-                        // Auto-dismiss cookie consent modal if present
-                        var cookieBtns = document.querySelectorAll('div[role="dialog"] button, div[role="dialog"] div[role="button"]');
-                        for (var c = 0; c < cookieBtns.length; c++) {
-                            var cTxt = getBtnText(cookieBtns[c]);
-                            if (isVisible(cookieBtns[c]) && isEnabled(cookieBtns[c]) &&
-                                /^(Allow all cookies|Accept all|Allow essential and optional cookies)$/i.test(cTxt)) {
-                                cookieBtns[c].click();
-                                return;
-                            }
+                        if (window.autoPpFileChosen && step.fileChosenAt === 0) {
+                            step.fileChosenAt = now;
                         }
 
                         // Check login gate
                         var loginPass = document.querySelector('input[name="pass"], input#pass');
                         var loginEmail = document.querySelector('input[name="email"], input#email');
-                        if (loginPass && loginEmail && isVisible(loginPass)) {
+                        if ((loginPass && loginEmail && isVisible(loginPass)) ||
+                            window.location.href.indexOf('/login') !== -1) {
                             report("LOGIN_REQUIRED");
                             return;
                         }
 
-                        // Step 5: Wait for dialog to close after clicking Save
-                        if (step.clickedSave) {
-                            var dialog = document.querySelector('div[role="dialog"]');
-                            if (!dialog) {
-                                step.done = true;
-                                report("Profile Picture Upload Completed!");
-                                setTimeout(function() {
-                                    if (window.AutoPpBridge && typeof window.AutoPpBridge.onCompleted === 'function') {
-                                        window.AutoPpBridge.onCompleted();
-                                    }
-                                }, 300);
-                                return;
-                            }
-                            if ((step.ticks - step.saveWaitTicks) === 12) {
-                                // Nudge Save once again if modal is still open
-                                var retrySave = document.querySelectorAll('div[role="dialog"] div[role="button"], div[role="dialog"] button');
-                                for (var rs = 0; rs < retrySave.length; rs++) {
-                                    if (isVisible(retrySave[rs]) && isEnabled(retrySave[rs]) &&
-                                        /^(Save|Save photo|Save picture|সেভ করুন|সংরক্ষণ করুন|সেভ|Simpan|Guardar|Enregistrer|Speichern|Salvar|Salva|Сохранить|حفظ|Lưu|บันทึก|保存|저장)$/i.test(getBtnText(retrySave[rs]))) {
-                                        retrySave[rs].click();
-                                        break;
+                        var visibleDialogs = getVisibleDialogs();
+                        var ppDialog = findPpDialog(visibleDialogs);
+
+                        // Dismiss cookie consent or non-PP blocking modals if present
+                        if (!ppDialog && visibleDialogs.length > 0) {
+                            for (var dIdx = 0; dIdx < visibleDialogs.length; dIdx++) {
+                                var modalBtns = visibleDialogs[dIdx].querySelectorAll('button, div[role="button"]');
+                                for (var c = 0; c < modalBtns.length; c++) {
+                                    var cTxt = getBtnText(modalBtns[c]);
+                                    if (isVisible(modalBtns[c]) && isEnabled(modalBtns[c]) &&
+                                        /(allow all cookies|accept all|allow essential|accept cookies|সব কুকি অনুমোদন|सभी कुकीज़|izinkan semua cookie|السماح بملفات|permitir todas|autoriser tous|alle cookies|accetta tutti|aceitar todos|not now|এখন না)/i.test(cTxt)) {
+                                        dispatchDomClick(modalBtns[c]);
+                                        return;
                                     }
                                 }
                             }
-                            if (step.ticks - step.saveWaitTicks > 35) {
+                        }
+
+                        // Step 5: Verify REAL Save completion (never fake success on timeout!)
+                        if (step.clickedSave) {
+                            if (ppDialog) {
+                                step.dialogClosedCount = 0;
+                                var dAlert = ppDialog.querySelector('[role="alert"]');
+                                var dAlertTxt = dAlert ? getBtnText(dAlert) : '';
+                                if (dAlertTxt && UPLOAD_ERROR_RE.test(dAlertTxt)) {
+                                    failUpload('Facebook rejected photo');
+                                    return;
+                                }
+                                var stillSpinning = !!ppDialog.querySelector('[role="progressbar"], [aria-busy="true"]');
+                                var waitElapsed = now - step.saveWaitAt;
+                                if (!stillSpinning && waitElapsed >= 2500 * (step.saveRetries + 1) && step.saveRetries < 3) {
+                                    var retrySave = findSaveButtonStructural(ppDialog);
+                                    if (retrySave) {
+                                        step.saveRetries++;
+                                        dispatchDomClick(retrySave);
+                                        if (step.saveRetries > 1) tapElement(retrySave, true);
+                                    }
+                                }
+                                if (waitElapsed > 35000) {
+                                    failUpload('Save did not finish');
+                                }
+                                return;
+                            }
+
+                            var pageAlert = document.querySelector('[role="alert"]');
+                            var pageAlertTxt = pageAlert ? getBtnText(pageAlert) : '';
+                            if (pageAlertTxt && UPLOAD_ERROR_RE.test(pageAlertTxt) && isVisible(pageAlert)) {
+                                failUpload('Upload error on page');
+                                return;
+                            }
+
+                            step.dialogClosedCount++;
+                            if (step.dialogClosedCount >= 3 && window.autoPpFileChosen) {
                                 step.done = true;
+                                report("Profile Picture Upload Completed!");
                                 if (window.AutoPpBridge && typeof window.AutoPpBridge.onCompleted === 'function') {
                                     window.AutoPpBridge.onCompleted();
                                 }
@@ -1790,134 +2579,168 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             return;
                         }
 
-                        // Step 4: Look for Save button inside preview/cropper dialog once photo is chosen
-                        if (window.autoPpFileChosen || step.triggeredUpload) {
-                            var saveCandidates = document.querySelectorAll('div[role="dialog"] div[role="button"], div[role="dialog"] button, div[role="button"], button');
-                            for (var i = 0; i < saveCandidates.length; i++) {
-                                var sBtn = saveCandidates[i];
-                                var sTxt = getBtnText(sBtn);
-                                if (isVisible(sBtn) && isEnabled(sBtn) &&
-                                    /^(Save|Save photo|Save picture|সেভ করুন|সংরক্ষণ করুন|সেভ|Simpan|Guardar|Enregistrer|Speichern|Salvar|Salva|Сохранить|حفظ|Lưu|บันทึก|保存|저장)$/i.test(sTxt)) {
-                                    if (step.saveSeenTicks === 0) {
-                                        step.saveSeenTicks = step.ticks;
+                        // Step 4: Look for Save button ONLY after file chooser actually supplied the photo
+                        if (window.autoPpFileChosen) {
+                            if (ppDialog) {
+                                var isUploading = !!ppDialog.querySelector('[role="progressbar"], [aria-busy="true"]');
+                                if (isUploading) {
+                                    return;
+                                }
+                                var saveBtn = null;
+                                var saveCandidates = ppDialog.querySelectorAll('div[role="button"], button');
+                                for (var i = 0; i < saveCandidates.length; i++) {
+                                    var sBtn = saveCandidates[i];
+                                    var sTxt = getBtnText(sBtn);
+                                    if (isVisible(sBtn) && isEnabled(sBtn) && SAVE_RE.test(sTxt)) {
+                                        saveBtn = sBtn;
+                                        break;
+                                    }
+                                }
+                                if (!saveBtn && (now - step.fileChosenAt) >= 1800 && dialogHasPreviewImage(ppDialog)) {
+                                    saveBtn = findSaveButtonStructural(ppDialog);
+                                }
+                                if (saveBtn) {
+                                    if (step.saveSeenAt === 0) {
+                                        step.saveSeenAt = now;
                                         report("Saving Profile Picture...");
                                         return;
                                     }
-                                    if (step.ticks - step.saveSeenTicks >= 1) {
+                                    if (now - step.saveSeenAt >= 200) {
                                         step.clickedSave = true;
-                                        step.saveWaitTicks = step.ticks;
+                                        step.saveWaitAt = now;
                                         report("Saving Profile Picture...");
-                                        sBtn.click();
-                                        tapElement(sBtn);
+                                        dispatchDomClick(saveBtn);
                                     }
                                     return;
                                 }
                             }
+                            if ((now - step.fileChosenAt) > 30000) {
+                                failUpload('Save button not found');
+                                return;
+                            }
                         }
 
-                        // Retry upload trigger if file chooser wasn't called yet (~1.2s at 180ms ticks = 7 ticks)
-                        if (step.triggeredUpload && !window.autoPpFileChosen && (step.ticks - step.uploadTryTicks) >= 7 && step.uploadRetries < 8) {
+                        // Retry upload trigger if file chooser wasn't called yet
+                        if (step.triggeredUpload && !window.autoPpFileChosen && (now - step.uploadTryAt) >= 2000 && step.uploadRetries < 8) {
                             step.triggeredUpload = false;
                             step.uploadRetries++;
                         }
 
-                        // Step 3: Inside "Choose profile picture" / "Update profile picture" dialog, perform real native tap on Upload photo
-                        if ((step.clickedChoose || document.querySelector('div[role="dialog"]')) && !step.triggeredUpload && !window.autoPpFileChosen) {
-                            var uploadBtns = document.querySelectorAll('div[role="dialog"] div[role="button"], div[role="dialog"] button, div[role="dialog"] span, div[role="button"], button');
+                        // Step 3: Inside Profile Picture dialog ONLY, native-tap Upload photo
+                        if (ppDialog && !step.triggeredUpload && !window.autoPpFileChosen) {
+                            if (!window.autoPpFileReady) {
+                                return;
+                            }
+                            var uploadBtns = ppDialog.querySelectorAll('div[role="button"], button, label, a[role="button"]');
                             for (var u = 0; u < uploadBtns.length; u++) {
                                 var ub = uploadBtns[u];
+                                if (!isVisible(ub) || !isEnabled(ub)) continue;
                                 var uTxt = getBtnText(ub);
-                                var clickableUb = ub.closest('[role="button"], button, label');
-                                if (clickableUb && isVisible(clickableUb) && uTxt.length < 40 &&
-                                    /(upload photo|upload picture|upload from device|ছবি আপলোড|ফটো আপলোড|unggah foto|subir foto|ajouter une photo|foto hochladen|carregar foto|загрузить фото|تحميل صورة|tải ảnh lên|อัปโหลดรูป)/i.test(uTxt)) {
-                                    if (isEnabled(clickableUb)) {
-                                        step.triggeredUpload = true;
-                                        step.uploadTryTicks = step.ticks;
-                                        report("Auto Uploading Photo...");
-                                        tapElement(clickableUb);
-                                        return;
-                                    }
+                                if (uTxt.length > 0 && uTxt.length < 64 && !CLOSE_OR_CANCEL_RE.test(uTxt) && !UPLOAD_SKIP_RE.test(uTxt) && UPLOAD_RE.test(uTxt)) {
+                                    step.triggeredUpload = true;
+                                    step.uploadTryAt = now;
+                                    report("Auto Uploading Photo...");
+                                    tapElement(ub, true);
+                                    return;
                                 }
                             }
 
-                            var dialogInputs = document.querySelectorAll('div[role="dialog"] input[type="file"]');
-                            for (var f = 0; f < dialogInputs.length; f++) {
-                                var inp = dialogInputs[f];
-                                if (inp && (!inp.files || inp.files.length === 0)) {
-                                    step.triggeredUpload = true;
-                                    step.uploadTryTicks = step.ticks;
-                                    report("Auto Uploading Photo...");
-                                    inp.click();
-                                    return;
-                                }
+                            var structUpload = findUploadButtonStructural(ppDialog);
+                            if (structUpload) {
+                                step.triggeredUpload = true;
+                                step.uploadTryAt = now;
+                                report("Auto Uploading Photo...");
+                                tapElement(structUpload, true);
+                                return;
                             }
                         }
 
                         // Retry Choose menu item if dialog didn't appear
-                        if (step.clickedChoose && !document.querySelector('div[role="dialog"]') && !window.autoPpFileChosen && (step.ticks - step.chooseTryTicks) >= 6 && step.chooseRetries < 5) {
+                        if (step.clickedChoose && !ppDialog && !window.autoPpFileChosen && (now - step.chooseTryAt) >= 1800 && step.chooseRetries < 6) {
                             step.clickedChoose = false;
                             step.chooseRetries++;
                         }
 
-                        // Step 2: Click "Choose profile picture" / "Update profile picture" from the menu opened by avatar click
-                        if (step.clickedAvatar && !step.clickedChoose) {
-                            var menuItems = document.querySelectorAll('div[role="menuitem"], a[role="menuitem"], div[role="menu"] div[role="button"], div[role="menu"] a, div[role="button"], a[role="button"], span');
+                        // Step 2: Click "Choose profile picture" / "Update profile picture" from the open menu
+                        var openMenu = document.querySelector('[role="menu"]');
+                        if (openMenu && isVisible(openMenu) && !step.clickedChoose && !ppDialog) {
+                            var menuItems = openMenu.querySelectorAll('div[role="menuitem"], a[role="menuitem"], div[role="button"], a');
                             for (var m = 0; m < menuItems.length; m++) {
                                 var mi = menuItems[m];
-                                var clickTarget = mi.closest('[role="menuitem"], [role="button"], a');
-                                var mTxt = (mi.innerText || '').trim();
-                                if (clickTarget && isVisible(clickTarget) && mTxt.length > 0 && mTxt.length < 45 &&
-                                    /^(Choose profile picture|Select profile picture|Update profile picture|Add profile picture|Change profile picture|প্রোফাইল ছবি বাছাই করুন|প্রোফাইল ছবি বেছে নিন|প্রোফাইল ছবি পরিবর্তন করুন|প্রোফাইল ছবি আপডেট করুন|প্রোফাইল ছবি যোগ করুন|Pilih foto profil|Elegir foto de perfil|Choisir une photo de perfil|Selecionar foto do perfil|Profilbild auswählen|Выбрать фото профиля|اختر صورة الملف الشخصي|Chọn ảnh đại diện|เลือกรูปโปรไฟล์)$/i.test(mTxt)) {
+                                var mTxt = getBtnText(mi);
+                                if (isVisible(mi) && isEnabled(mi) && mTxt.length > 0 && mTxt.length < 70 &&
+                                    !VIEW_SKIP_RE.test(mTxt) && !COVER_SKIP_RE.test(mTxt) &&
+                                    (CHOOSE_PP_RE.test(mTxt) || UPLOAD_RE.test(mTxt))) {
                                     step.clickedChoose = true;
-                                    step.chooseTryTicks = step.ticks;
+                                    step.chooseTryAt = now;
                                     report("Selecting Choose Profile Picture...");
-                                    if (step.chooseRetries === 0) {
-                                        clickTarget.click();
+                                    var isDirectUpload = UPLOAD_RE.test(mTxt);
+                                    if (isDirectUpload || step.chooseRetries > 0) {
+                                        tapElement(mi, true);
                                     } else {
-                                        tapElement(clickTarget);
+                                        dispatchDomClick(mi);
                                     }
                                     return;
                                 }
                             }
+
+                            var popupItems = openMenu.querySelectorAll('[role="menuitem"], [role="button"], a');
+                            for (var p = 0; p < popupItems.length; p++) {
+                                var pi = popupItems[p];
+                                if (!isVisible(pi) || !isEnabled(pi)) continue;
+                                var pTxt = getBtnText(pi);
+                                if (VIEW_SKIP_RE.test(pTxt) || CLOSE_OR_CANCEL_RE.test(pTxt) || COVER_SKIP_RE.test(pTxt)) continue;
+                                step.clickedChoose = true;
+                                step.chooseTryAt = now;
+                                report("Selecting Choose Profile Picture...");
+                                if (step.chooseRetries > 0) {
+                                    tapElement(pi, true);
+                                } else {
+                                    dispatchDomClick(pi);
+                                }
+                                return;
+                            }
                         }
 
-                        // Retry Avatar click if menu didn't appear
-                        if (step.clickedAvatar && !step.clickedChoose && !document.querySelector('div[role="dialog"]') && (step.ticks - step.avatarTryTicks) >= 6 && step.avatarRetries < 5) {
+                        // Retry Avatar click ONLY if neither menu nor dialog opened yet
+                        if (step.clickedAvatar && (!openMenu || !isVisible(openMenu)) && !step.clickedChoose && !ppDialog && (now - step.avatarTryAt) >= 2200 && step.avatarRetries < 6) {
                             step.clickedAvatar = false;
                             step.avatarRetries++;
                         }
 
-                        // Step 1: On Desktop Profile page, click profile avatar / camera icon
-                        if (!step.clickedAvatar) {
-                            var avatarSelectors = [
-                                'div[aria-label*="Update profile picture" i]',
-                                'div[aria-label*="Add a profile picture" i]',
-                                'div[aria-label*="Change profile picture" i]',
-                                'div[aria-label*="Profile picture actions" i]',
-                                'div[aria-label*="profile picture" i][role="button"]',
-                                'a[aria-label*="profile picture" i]',
-                                'div[role="button"][aria-label*="প্রোফাইল ছবি" i]',
-                                'div[role="button"][aria-label*="Foto profil" i]'
-                            ];
-                            for (var s = 0; s < avatarSelectors.length; s++) {
-                                var target = document.querySelector(avatarSelectors[s]);
-                                if (isVisible(target)) {
-                                    step.clickedAvatar = true;
-                                    step.avatarTryTicks = step.ticks;
-                                    report("Opening Profile Picture Picker...");
-                                    if (step.avatarRetries === 0) {
-                                        target.click();
-                                    } else {
-                                        tapElement(target);
-                                    }
-                                    return;
+                        // Step 1: On Profile page, click profile avatar / camera icon
+                        if (!step.clickedAvatar && (!openMenu || !isVisible(openMenu)) && !ppDialog) {
+                            var avatarTarget = findAvatarStructural();
+                            if (isVisible(avatarTarget)) {
+                                step.clickedAvatar = true;
+                                step.avatarTryAt = now;
+                                report("Opening Profile Picture Picker...");
+                                if (step.avatarRetries > 0) {
+                                    tapElement(avatarTarget, true);
+                                } else {
+                                    dispatchDomClick(avatarTarget);
                                 }
+                                return;
+                            }
+                        }
+
+                        if ((now - startMs) > 75000 && !step.clickedSave) {
+                            if (!step.clickedAvatar) {
+                                failUpload('Avatar not found');
+                            } else if (!ppDialog && !step.clickedChoose) {
+                                failUpload('Picker menu not found');
+                            } else if (!window.autoPpFileChosen) {
+                                failUpload('Upload button timeout');
+                            } else {
+                                failUpload('Profile picker timeout');
                             }
                         }
                     } finally {
                         isRunningStep = false;
                     }
                 }
+
+                window.autoPpPulse = autoPpLoop;
 
                 if (window.MutationObserver && document.body) {
                     var obsScheduled = false;
@@ -1927,45 +2750,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         setTimeout(function() {
                             obsScheduled = false;
                             autoPpLoop();
-                        }, 70);
+                        }, 90);
                     });
                     obs.observe(document.body, { childList: true, subtree: true });
                 }
 
-                setInterval(autoPpLoop, 180);
-                setTimeout(autoPpLoop, 120);
+                setInterval(autoPpLoop, 220);
+                setTimeout(autoPpLoop, 150);
             })();
         """.trimIndent()
     }
 
-    private fun getNextNameFromStore(): Triple<String, String, String> {
+    private fun getNextNameFromStore(preferredGender: String): Triple<String, String, String> {
+        val targetGender = if (preferredGender.equals("female", ignoreCase = true)) "female" else "male"
         val customNamesStr = _uiState.value.customNamesList
         if (customNamesStr.trim().isNotEmpty()) {
-            val lines = customNamesStr.trim().split("\n").map { it.trim() }.filter { it.isNotEmpty() }
-            if (lines.isNotEmpty()) {
+            val allLines = customNamesStr.trim().split("\n").map { it.trim() }.filter { it.isNotEmpty() }
+            if (allLines.isNotEmpty()) {
+                val matchingLines = allLines.filter { line ->
+                    val parts = if (line.contains("|")) line.split("|") else line.split(" ")
+                    val g = parts.getOrNull(2)?.trim()?.lowercase().orEmpty()
+                    if (targetGender == "female") g.startsWith("f") else g.startsWith("m")
+                }
+                val pool = if (matchingLines.isNotEmpty()) matchingLines else allLines
                 var currentIndex = sp.getInt(KEY_NAME_INDEX, 0)
-                if (currentIndex >= lines.size) currentIndex = 0
-                val line = lines[currentIndex]
+                if (currentIndex >= pool.size) currentIndex = 0
+                val line = pool[currentIndex]
                 sp.edit().putInt(KEY_NAME_INDEX, currentIndex + 1).apply()
 
                 val parts = if (line.contains("|")) line.split("|") else line.split(" ")
-                val fName = parts.getOrNull(0)?.trim() ?: "David"
-                val lName = parts.getOrNull(1)?.trim() ?: "Smith"
-                val gender = parts.getOrNull(2)?.trim()?.lowercase() ?: "male"
-                return Triple(fName, lName, if (gender.startsWith("f")) "female" else "male")
+                val fName = parts.getOrNull(0)?.trim() ?: if (targetGender == "female") "Mary" else "David"
+                val lName = parts.getOrNull(1)?.trim() ?: if (targetGender == "female") "Miller" else "Smith"
+                return Triple(fName, lName, targetGender)
             }
         }
 
+        val filteredDefaults = defaultNameList.filter { line ->
+            val g = line.split("|").getOrNull(2)?.trim()?.lowercase().orEmpty()
+            if (targetGender == "female") g.startsWith("f") else g.startsWith("m")
+        }.ifEmpty { defaultNameList }
+
         var currentIndex = sp.getInt(KEY_NAME_INDEX, 0)
-        if (currentIndex >= defaultNameList.size) currentIndex = 0
-        val line = defaultNameList[currentIndex]
+        if (currentIndex >= filteredDefaults.size) currentIndex = 0
+        val line = filteredDefaults[currentIndex]
         sp.edit().putInt(KEY_NAME_INDEX, currentIndex + 1).apply()
 
         val parts = if (line.contains("|")) line.split("|") else line.split(" ")
-        val fName = parts.getOrNull(0)?.trim() ?: "David"
-        val lName = parts.getOrNull(1)?.trim() ?: "Smith"
-        val gender = parts.getOrNull(2)?.trim()?.lowercase() ?: "male"
-        return Triple(fName, lName, if (gender.startsWith("f")) "female" else "male")
+        val fName = parts.getOrNull(0)?.trim() ?: if (targetGender == "female") "Mary" else "David"
+        val lName = parts.getOrNull(1)?.trim() ?: if (targetGender == "female") "Miller" else "Smith"
+        return Triple(fName, lName, targetGender)
     }
 
     private fun getOptimizedCookieString(rawCookies: String): String {
@@ -1989,9 +2822,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun buildFbAutomationScript(): String {
+    internal fun buildFbAutomationScript(): String {
         val random = Random()
-        val (fName, lName, genderType) = getNextNameFromStore()
+        val selectedGender = if (_uiState.value.autoCreateGender.equals("female", ignoreCase = true)) "female" else "male"
+        val (fName, lName, genderType) = getNextNameFromStore(selectedGender)
         val genderValue = if (genderType == "female") "1" else "2"
         val birthYear = 1996 + random.nextInt(8)
         val birthMonth = 1 + random.nextInt(12)
@@ -2157,13 +2991,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         return;
                     }
 
-                    var genderRadio = document.querySelector('input[name="sex"][value="$genderValue"]');
-                    if (genderRadio && genderRadio.offsetWidth > 0 && !done.gender) {
-                        done.gender = true;
-                        genderRadio.click(); genderRadio.checked = true;
-                        genderRadio.dispatchEvent(new Event('change', { bubbles: true }));
-                        setTimeout(function() { triggerNext(); }, $stepClickDelay);
-                        return;
+                    if (!done.gender) {
+                        var genderRadio = document.querySelector('input[name="sex"][value="$genderValue"]');
+                        var genderLabel = genderRadio ? (genderRadio.closest('label') || genderRadio.parentElement) : null;
+                        var isRadioAreaVisible = genderRadio && (
+                            (genderRadio.offsetWidth > 0 && genderRadio.offsetHeight > 0) ||
+                            (genderLabel && genderLabel.offsetWidth > 0 && genderLabel.offsetHeight > 0)
+                        );
+                        if (isRadioAreaVisible) {
+                            done.gender = true;
+                            if (genderLabel && genderLabel !== genderRadio) {
+                                try { genderLabel.click(); } catch (e) {}
+                            }
+                            try { genderRadio.click(); } catch (e) {}
+                            genderRadio.checked = true;
+                            genderRadio.dispatchEvent(new Event('input', { bubbles: true }));
+                            genderRadio.dispatchEvent(new Event('change', { bubbles: true }));
+                            setTimeout(function() { triggerNext(); }, $stepClickDelay);
+                            return;
+                        }
+                        var roleRadios = document.querySelectorAll('div[role="radio"], [role="radiogroup"] [role="button"]');
+                        if (roleRadios && roleRadios.length >= 2) {
+                            var femaleRe = /^(female|woman|নারী|মহিলা|স্ত্রী|महिला|स्त्री|perempuan|wanita|أنثى|mujer|femme|feminino|weiblich|donna|kadın|nữ|ผู้หญิง|babae|женский|жіноча|خاتون|زن|महिला|பெண்|మహిళ|સ્ત્રી|ਔਰਤ|ಮಹಿಳೆ|സ്ത്രീ|ස්ත්‍රී|အမျိုးသမီး|ស្រី|女|女性|여|여성|kobieta|vrouw|kvinna|kvinne|kvinde|nainen|žena|nő|femeie|γυναίκα|נקבה|mwanamke|mace|ሴት|vroulik)$/i;
+                            var maleRe = /^(male|man|পুরুষ|ছেলে|पुरुष|laki-laki|pria|lelaki|ذكر|hombre|homme|masculino|männlich|uomo|erkek|nam|ผู้ชาย|lalaki|мужской|чоловіча|مرد|पुरुष|ஆண்|పురుషుడు|પુરુષ|ਪੁਰਸ਼|ಪುರುಷ|പുരുഷൻ|පුරුෂ|အမျိုးသား|ប្រុស|男|男性|남|남성|mężczyzna|man|mand|mies|muž|férfi|bărbat|άνδρας|זכר|mwanamume|namiji|ወንድ|manlik)$/i;
+                            var targetRe = ("$genderType" === "female") ? femaleRe : maleRe;
+                            var hasFemale = false, hasMale = false, matchedRoleEl = null;
+                            for (var rIdx = 0; rIdx < roleRadios.length; rIdx++) {
+                                var rr = roleRadios[rIdx];
+                                if (rr.offsetWidth <= 0 && rr.offsetHeight <= 0) continue;
+                                var rTxt = (rr.innerText || rr.getAttribute('aria-label') || '').trim();
+                                if (femaleRe.test(rTxt)) hasFemale = true;
+                                if (maleRe.test(rTxt)) hasMale = true;
+                                if (targetRe.test(rTxt)) matchedRoleEl = rr;
+                            }
+                            if (hasFemale && hasMale && matchedRoleEl) {
+                                done.gender = true;
+                                try { matchedRoleEl.click(); } catch (e) {}
+                                matchedRoleEl.dispatchEvent(new Event('change', { bubbles: true }));
+                                setTimeout(function() { triggerNext(); }, $stepClickDelay);
+                                return;
+                            }
+                        }
                     }
 
                     var passInput = document.querySelector('input[type="password"]') || document.querySelector('input[name="reg_passwd__"]');
@@ -2420,12 +3288,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
-        stopMailModOtpPolling()
         uidCookieWatcherJob?.cancel()
         autoPpTimeoutJob?.cancel()
+        autoPpHeartbeatJob?.cancel()
+        autoUidCheckCloseJob?.cancel()
         cancelAllBgChecks()
-        LocalProxyRelay.setErrorListener(null)
-        WebViewProxyController.disconnectImmediate(appContext)
         super.onCleared()
     }
 
@@ -2433,6 +3300,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val PREF_NAME = "FBToolSecretStore"
         private const val KEY_PASSWORD = "permanent_password"
         private const val KEY_SAVED_SHEET = "saved_excel_sheet_data_v12"
+        private const val KEY_UID_CHECK_STATUSES = "uid_check_statuses_v1"
         private const val KEY_PERSISTENT_RANGE = "persistent_range_input"
         private const val KEY_SHEET_MODE = "sheet_mode_type_v1"
         private const val KEY_SPEED_MULTIPLIER = "automation_speed_multiplier_v1"
@@ -2450,10 +3318,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val KEY_NAME_INDEX = "saved_custom_name_index_v1"
         private const val KEY_IS_DARK_THEME = "is_dark_theme_v1"
         private const val KEY_FB_LOCALE = "selected_fb_locale_v1"
-        private const val KEY_PROXY_ENABLED = "proxy_enabled_v1"
-        private const val KEY_PROXY_COUNTRY_MODE = "proxy_country_mode_v1"
-        private const val KEY_PROXY_PROTOCOL = "proxy_protocol_v1"
-        private const val KEY_PROXY_RAW_LINE = "proxy_raw_line_v1"
+        private const val KEY_AUTO_CREATE_GENDER = "auto_create_gender_v1"
 
         const val DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"

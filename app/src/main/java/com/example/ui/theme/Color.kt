@@ -35,6 +35,7 @@ val BtnPassBlue = Color(0xFF0369A1)
 val Btn2FaPurple = Color(0xFF7C3AED)
 val Btn2FaGenGreen = Color(0xFF059669)
 val BtnAutoPpOrange = Color(0xFFEA580C)
+val BtnLoginCcCyan = Color(0xFF0891B2)
 
 // Action & Drawer Colors
 val BtnGetManualBlue = Color(0xFF0284C7)

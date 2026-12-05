@@ -26,6 +26,7 @@ object Z {
     val FACEBOOK_2FA_URL: String get() = EncodedLinks.fbTwoFaUrl
     val DONGVAN_OAUTH_URL: String get() = EncodedLinks.dvOauthUrl
     val DONGVAN_CODE_URL: String get() = EncodedLinks.dvCodeUrl
+    const val DONGVAN_CHECK_UID_URL = "https://dongvanfb.net/check_live_uid/"
     const val DEFAULT_DONGVAN_API_KEY = ""
     val TELEGRAM_URL: String get() = EncodedLinks.tgChannelUrl
     val FB_COOKIE_DOMAIN: String get() = EncodedLinks.fbCookieDomain

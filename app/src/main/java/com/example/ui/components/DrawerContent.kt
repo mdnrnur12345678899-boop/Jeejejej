@@ -30,10 +30,14 @@ import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Email
+import androidx.compose.material.icons.filled.Female
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Male
 import androidx.compose.material.icons.filled.PermDeviceInformation
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shield
@@ -42,6 +46,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -87,7 +93,11 @@ fun RcDrawerContent(
     onClearSheet: () -> Unit,
     onOpenLanguagePicker: () -> Unit,
     onOpenUserAgent: () -> Unit,
-    onRotateDeviceId: () -> Unit = {}
+    onRotateDeviceId: () -> Unit = {},
+    onOpenLoginCookie: () -> Unit = {},
+    onUploadPpFolder: () -> Unit = {},
+    onToggleCustomPpMode: (Boolean) -> Unit = {},
+    onSelectAutoCreateGender: (String) -> Unit = {}
 ) {
     val palette = LocalRcPalette.current
     val selectedLang = FacebookLanguages.findByLocale(state.fbLocale)
@@ -197,6 +207,10 @@ fun RcDrawerContent(
                             text = selectedLang.locale.uppercase(),
                             accent = Color(0xFFFDE68A)
                         )
+                        StatusChip(
+                            text = if (state.autoCreateGender == "female") "FEMALE" else "MALE",
+                            accent = if (state.autoCreateGender == "female") Color(0xFFF9A8D4) else Color(0xFF93C5FD)
+                        )
                     }
                 }
             }
@@ -258,6 +272,33 @@ fun RcDrawerContent(
                 }
             }
 
+            // AUTO CREATE GENDER (Male / Female)
+            SectionLabel(title = "AUTO CREATE GENDER", color = SectionCyan)
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                GenderSelectorTile(
+                    label = "Male",
+                    icon = Icons.Filled.Male,
+                    accentColor = Color(0xFF2563EB),
+                    isSelected = state.autoCreateGender != "female",
+                    testTag = "menu_gender_male",
+                    onClick = { onSelectAutoCreateGender("male") },
+                    modifier = Modifier.weight(1f)
+                )
+                GenderSelectorTile(
+                    label = "Female",
+                    icon = Icons.Filled.Female,
+                    accentColor = Color(0xFFDB2777),
+                    isSelected = state.autoCreateGender == "female",
+                    testTag = "menu_gender_female",
+                    onClick = { onSelectAutoCreateGender("female") },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
             // SYSTEM & IDENTITY GROUP CARD
             SectionLabel(title = "SYSTEM & IDENTITY", color = SectionCyan)
 
@@ -268,6 +309,16 @@ fun RcDrawerContent(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column {
+                    DrawerMenuRow(
+                        title = "Login CC",
+                        subtitle = "Paste cookie to login instantly",
+                        icon = Icons.Filled.Key,
+                        badgeColor = Color(0xFF7C3AED),
+                        trailingChip = "LOGIN",
+                        testTag = "menu_login_cc",
+                        onClick = onOpenLoginCookie
+                    )
+                    HorizontalDivider(color = palette.inputBorder.copy(alpha = 0.65f))
                     DrawerMenuRow(
                         title = "RC API Key",
                         subtitle = if (state.rcApiKey.isNotBlank()) "Key: ••••${state.rcApiKey.takeLast(4)}" else "Tap to set API key",
@@ -288,6 +339,7 @@ fun RcDrawerContent(
                         testTag = "menu_device_id",
                         onClick = onRotateDeviceId
                     )
+                    HorizontalDivider(color = palette.inputBorder.copy(alpha = 0.65f))
                     DrawerMenuRow(
                         title = Z.TG_HANDLE,
                         subtitle = "Official Telegram channel",
@@ -369,6 +421,91 @@ fun RcDrawerContent(
                         testTag = "menu_language_picker",
                         onClick = onOpenLanguagePicker
                     )
+                }
+            }
+
+            // AUTO PP & CUSTOM PHOTOS CARD
+            SectionLabel(title = "AUTO PP & CUSTOM FOLDER", color = BrandAmber)
+
+            Surface(
+                color = palette.inputBackground,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, palette.inputBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column {
+                    DrawerMenuRow(
+                        title = "Upload PP",
+                        subtitle = if (state.customPpFolderName.isNotEmpty()) {
+                            "${state.customPpFolderName} (${state.customPpCount} pics)"
+                        } else {
+                            "Choose photo folder from File Manager"
+                        },
+                        icon = Icons.Filled.FolderOpen,
+                        badgeColor = Color(0xFFEA580C),
+                        trailingChip = if (state.customPpCount > 0) "${state.customPpCount} PICS" else "FOLDER",
+                        testTag = "menu_upload_pp",
+                        onClick = onUploadPpFolder
+                    )
+                    HorizontalDivider(color = palette.inputBorder.copy(alpha = 0.65f))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 56.dp)
+                            .clickable { onToggleCustomPpMode(!state.isCustomPpMode) }
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                            .testTag("menu_custom_pp_switch_row"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(11.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0xFF0284C7).copy(alpha = if (palette.isDark) 0.22f else 0.14f))
+                                .border(1.dp, Color(0xFF0284C7).copy(alpha = 0.4f), RoundedCornerShape(10.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.PhotoLibrary,
+                                contentDescription = "Custom vs Auto PP Switch",
+                                tint = Color(0xFF38BDF8),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (state.isCustomPpMode) "PP Source: Custom" else "PP Source: Auto",
+                                color = palette.primaryText,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = if (state.isCustomPpMode) {
+                                    "Rotating photos from your folder"
+                                } else {
+                                    "Using 40,000 unique AI designs"
+                                },
+                                color = palette.secondaryText,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Switch(
+                            checked = state.isCustomPpMode,
+                            onCheckedChange = onToggleCustomPpMode,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = Color(0xFFEA580C),
+                                uncheckedThumbColor = Color(0xFF94A3B8),
+                                uncheckedTrackColor = Color(0xFF1E293B)
+                            ),
+                            modifier = Modifier.testTag("menu_custom_pp_switch")
+                        )
+                    }
                 }
             }
 
@@ -699,6 +836,80 @@ private fun SheetFormatSerialRow(
                     contentDescription = "Selected",
                     tint = DrawerFormatActiveGreen,
                     modifier = Modifier.size(17.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GenderSelectorTile(
+    label: String,
+    icon: ImageVector,
+    accentColor: Color,
+    isSelected: Boolean,
+    testTag: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalRcPalette.current
+    val bgColor = if (isSelected) {
+        accentColor.copy(alpha = if (palette.isDark) 0.28f else 0.14f)
+    } else {
+        palette.inputBackground
+    }
+    val borderColor = if (isSelected) accentColor else palette.inputBorder
+
+    Surface(
+        color = bgColor,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(if (isSelected) 1.5.dp else 1.dp, borderColor),
+        modifier = modifier
+            .heightIn(min = 52.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .testTag(testTag)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (isSelected) accentColor else palette.drawerInactiveItem),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = label,
+                        tint = if (isSelected) Color.White else palette.secondaryText,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+                Text(
+                    text = label,
+                    color = if (isSelected && palette.isDark) Color.White else palette.primaryText,
+                    fontSize = 13.sp,
+                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (isSelected) {
+                Icon(
+                    imageVector = Icons.Filled.CheckCircle,
+                    contentDescription = "$label selected",
+                    tint = accentColor,
+                    modifier = Modifier.size(16.dp)
                 )
             }
         }

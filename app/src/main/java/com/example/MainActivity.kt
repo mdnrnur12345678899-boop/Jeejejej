@@ -53,6 +53,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Send
@@ -91,6 +92,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.CheckerProfileManager
 import com.example.data.IntegrityGuard
@@ -104,6 +108,7 @@ import com.example.service.BackgroundPollingEngine
 import com.example.ui.components.ControlPanel
 import com.example.ui.components.RcDialogsHost
 import com.example.ui.components.RcDrawerContent
+import com.example.ui.theme.LocalRcPalette
 import com.example.ui.theme.MyApplicationTheme
 import com.example.viewmodel.ActiveDialog
 import com.example.viewmodel.MainViewModel
@@ -125,6 +130,19 @@ class MainActivity : ComponentActivity() {
             val results = if (uri != null) arrayOf(uri) else null
             fileUploadCallback?.onReceiveValue(results)
             fileUploadCallback = null
+        }
+
+    private val customPpFolderPickerLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
+            if (treeUri != null) {
+                try {
+                    contentResolver.takePersistableUriPermission(
+                        treeUri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                } catch (_: SecurityException) {}
+                viewModel.onCustomPpFolderSelected(treeUri.toString())
+            }
         }
 
     private val createCsvLauncher =
@@ -151,7 +169,7 @@ class MainActivity : ComponentActivity() {
         handleIntentAction(intent)
 
         setContent {
-            val state by viewModel.uiState.collectAsStateWithLifecycle()
+            val state by viewModel.uiState.collectAsStateWithLifecycle(minActiveState = Lifecycle.State.CREATED)
             val otpHistory by OtpManager.records.collectAsStateWithLifecycle()
             val notices by NoticeManager.notices.collectAsStateWithLifecycle()
             val unreadNoticeCount by NoticeManager.unreadCount.collectAsStateWithLifecycle()
@@ -179,6 +197,13 @@ class MainActivity : ComponentActivity() {
                     },
                     onExportCsv = { csvData ->
                         exportCsvSafely(csvData)
+                    },
+                    onPickCustomPpFolder = {
+                        try {
+                            customPpFolderPickerLauncher.launch(null)
+                        } catch (_: Exception) {
+                            viewModel.showToast("❌ ফাইল ম্যানেজার খোলা যায়নি!")
+                        }
                     }
                 )
             }
@@ -193,6 +218,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        startOtpBackgroundService()
         viewModel.refreshAppStatus()
         flushPendingOtpClipboard()
     }
@@ -312,9 +338,11 @@ fun RcCreateFbApp(
     unreadNoticeCount: Int,
     noticeError: String,
     onRequestFileChooser: (ValueCallback<Array<Uri>>?) -> Boolean,
-    onExportCsv: (String) -> Unit
+    onExportCsv: (String) -> Unit,
+    onPickCustomPpFolder: () -> Unit
 ) {
     val context = LocalContext.current
+    val palette = LocalRcPalette.current
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
 
@@ -323,6 +351,7 @@ fun RcCreateFbApp(
     var bgWebView1 by remember { mutableStateOf<WebView?>(null) }
     var twoFaWebView by remember { mutableStateOf<WebView?>(null) }
     var autoPpWebView by remember { mutableStateOf<WebView?>(null) }
+    var uidCheckWebView by remember { mutableStateOf<WebView?>(null) }
     var mountBgSlot0 by remember { mutableStateOf(false) }
     var mountBgSlot1 by remember { mutableStateOf(false) }
     var mainWebViewGen by remember { mutableIntStateOf(0) }
@@ -330,12 +359,54 @@ fun RcCreateFbApp(
     var bgWebView1Gen by remember { mutableIntStateOf(0) }
     var twoFaWebViewGen by remember { mutableIntStateOf(0) }
     var autoPpWebViewGen by remember { mutableIntStateOf(0) }
+    var uidCheckWebViewGen by remember { mutableIntStateOf(0) }
     var mainCrashCount by remember { mutableIntStateOf(0) }
     var bg0CrashCount by remember { mutableIntStateOf(0) }
     var bg1CrashCount by remember { mutableIntStateOf(0) }
     var lastMainUrl by remember { mutableStateOf<String?>(null) }
     val pendingBgUrls = remember { arrayOf<String?>(null, null) }
-    val latestAutoPpFilePath by rememberUpdatedState(state.autoPpFilePath)
+    var pendingAutoPpUrl by remember { mutableStateOf<String?>(null) }
+    var isAppInBackground by remember { mutableStateOf(false) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    isAppInBackground = false
+                }
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    isAppInBackground = true
+                    if (viewModel.uiState.value.isAutoPpTabOpen) {
+                        autoPpWebView?.apply {
+                            onResume()
+                            resumeTimers()
+                        }
+                        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                            if (viewModel.uiState.value.isAutoPpTabOpen) {
+                                autoPpWebView?.apply {
+                                    onResume()
+                                    resumeTimers()
+                                    evaluateJavascript("if(window.autoPpPulse){window.autoPpPulse();}", null)
+                                }
+                            }
+                        }, 120L)
+                    }
+                    if (viewModel.uiState.value.isUidCheckTabOpen) {
+                        uidCheckWebView?.apply {
+                            onResume()
+                            resumeTimers()
+                        }
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     BackHandler(
         enabled = drawerState.isOpen ||
@@ -396,6 +467,13 @@ fun RcCreateFbApp(
                         loadUrl("about:blank")
                     }
                     autoPpWebView?.apply {
+                        stopLoading()
+                        clearCache(true)
+                        clearFormData()
+                        clearHistory()
+                        loadUrl("about:blank")
+                    }
+                    uidCheckWebView?.apply {
                         stopLoading()
                         clearCache(true)
                         clearFormData()
@@ -466,12 +544,46 @@ fun RcCreateFbApp(
                     twoFaWebView?.stopLoading()
                     twoFaWebView?.loadUrl("about:blank")
                 }
-                is WebCommand.OpenAutoPpTab -> autoPpWebView?.loadUrl(cmd.url)
-                is WebCommand.EvalAutoPpJs -> autoPpWebView?.evaluateJavascript(cmd.script, null)
+                is WebCommand.OpenAutoPpTab -> {
+                    try { CookieManager.getInstance().flush() } catch (_: Exception) {}
+                    val wv = autoPpWebView
+                    if (wv != null) {
+                        pendingAutoPpUrl = null
+                        wv.apply {
+                            onResume()
+                            resumeTimers()
+                            stopLoading()
+                            loadUrl(cmd.url)
+                        }
+                    } else {
+                        pendingAutoPpUrl = cmd.url
+                    }
+                }
+                is WebCommand.EvalAutoPpJs -> {
+                    autoPpWebView?.apply {
+                        if (isAppInBackground) {
+                            onResume()
+                            resumeTimers()
+                        }
+                        evaluateJavascript(cmd.script, null)
+                    }
+                }
                 is WebCommand.NativeTapAutoPp -> performNativeTap(autoPpWebView, cmd.xRatio, cmd.yRatio)
                 WebCommand.CloseAutoPpTab -> {
+                    pendingAutoPpUrl = null
                     autoPpWebView?.stopLoading()
                     autoPpWebView?.loadUrl("about:blank")
+                }
+                is WebCommand.OpenUidCheckTab -> {
+                    uidCheckWebView?.apply {
+                        stopLoading()
+                        loadUrl(cmd.url)
+                    }
+                }
+                is WebCommand.EvalUidCheckJs -> uidCheckWebView?.evaluateJavascript(cmd.script, null)
+                WebCommand.CloseUidCheckTab -> {
+                    uidCheckWebView?.stopLoading()
+                    uidCheckWebView?.loadUrl("about:blank")
                 }
                 WebCommand.SyncCookiesForUid -> {
                     viewModel.checkCookiesForFirstUid(readMergedFacebookCookies())
@@ -525,7 +637,7 @@ fun RcCreateFbApp(
                 },
                 onClearSheet = {
                     scope.launch { drawerState.close() }
-                    viewModel.clearSheetData()
+                    viewModel.openDialog(ActiveDialog.ConfirmClearSheet)
                 },
                 onOpenLanguagePicker = {
                     scope.launch { drawerState.close() }
@@ -539,13 +651,27 @@ fun RcCreateFbApp(
                     scope.launch { drawerState.close() }
                     viewModel.rotateDeviceIdentityManually()
                 },
-
+                onOpenLoginCookie = {
+                    scope.launch { drawerState.close() }
+                    viewModel.openLoginCookieDialog()
+                },
+                onUploadPpFolder = {
+                    scope.launch { drawerState.close() }
+                    onPickCustomPpFolder()
+                },
+                onToggleCustomPpMode = { enabled ->
+                    viewModel.setCustomPpMode(enabled)
+                },
+                onSelectAutoCreateGender = { gender ->
+                    viewModel.setAutoCreateGender(gender)
+                }
             )
         }
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .background(palette.panelBackground)
                 .navigationBarsPadding()
         ) {
             ControlPanel(
@@ -576,6 +702,7 @@ fun RcCreateFbApp(
                     viewModel.on2FaGenFromClipboard(clipText)
                 },
                 onAutoPpClick = { viewModel.onAutoPpClick() },
+                onLoginCcClick = { viewModel.openLoginCookieDialog() },
                 onRangeInputChange = { viewModel.updateRangeInput(it) },
                 onGetManualClick = { viewModel.onGetManualClick() },
                 onOtpStatusClick = {
@@ -597,6 +724,7 @@ fun RcCreateFbApp(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
+                    .background(palette.panelBackground)
             ) {
                 // Hidden 2x Background Checker WebViews (lazily mounted only when checking runs)
                 if (mountBgSlot0) {
@@ -676,9 +804,125 @@ fun RcCreateFbApp(
                     }
                 }
 
-                // Hidden Auto PP Desktop WebView (invisible behind Main WebView)
-                if (state.isAutoPpTabOpen) {
-                    key(autoPpWebViewGen) {
+                // Persistent Hidden Auto PP Desktop WebView (always laid out behind Main WebView so background uploads never stall)
+                key(autoPpWebViewGen) {
+                    AndroidView(
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                layoutParams = FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                    setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                                }
+                                isFocusable = false
+                                isFocusableInTouchMode = false
+                                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                                setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                                settings.apply {
+                                    javaScriptEnabled = true
+                                    domStorageEnabled = true
+                                    databaseEnabled = true
+                                    userAgentString = MainViewModel.DESKTOP_UA
+                                    useWideViewPort = true
+                                    loadWithOverviewMode = true
+                                    allowFileAccess = true
+                                    allowContentAccess = true
+                                    loadsImagesAutomatically = true
+                                }
+                                val wv = this
+                                CookieManager.getInstance().apply {
+                                    setAcceptCookie(true)
+                                    setAcceptThirdPartyCookies(wv, true)
+                                }
+                                addJavascriptInterface(AutoPpBridge(viewModel), "AutoPpBridge")
+                                webViewClient = object : WebViewClient() {
+                                    override fun onPageCommitVisible(view: WebView?, url: String?) {
+                                        super.onPageCommitVisible(view, url)
+                                        if (!url.isNullOrBlank() && url != "about:blank") {
+                                            viewModel.onAutoPpPageFinished(url)
+                                        }
+                                    }
+
+                                    override fun onPageFinished(view: WebView?, url: String?) {
+                                        super.onPageFinished(view, url)
+                                        if (!url.isNullOrBlank() && url != "about:blank") {
+                                            viewModel.onAutoPpPageFinished(url)
+                                        }
+                                    }
+
+                                    override fun onRenderProcessGone(
+                                        view: WebView?,
+                                        detail: RenderProcessGoneDetail?
+                                    ): Boolean {
+                                        (view?.parent as? ViewGroup)?.removeView(view)
+                                        view?.destroy()
+                                        if (autoPpWebView === view) autoPpWebView = null
+                                        autoPpWebViewGen++
+                                        return true
+                                    }
+                                }
+                                webChromeClient = object : WebChromeClient() {
+                                    override fun onShowFileChooser(
+                                        webView: WebView?,
+                                        filePathCallback: ValueCallback<Array<Uri>>?,
+                                        fileChooserParams: FileChooserParams?
+                                    ): Boolean {
+                                        val autoPath = viewModel.getCurrentAutoPpFilePath()
+                                        if (autoPath.isNotEmpty()) {
+                                            val file = File(autoPath)
+                                            if (file.exists()) {
+                                                val fileUri = try {
+                                                    FileProvider.getUriForFile(
+                                                        ctx,
+                                                        "${ctx.packageName}.fileprovider",
+                                                        file
+                                                    )
+                                                } catch (_: Exception) {
+                                                    Uri.fromFile(file)
+                                                }
+                                                filePathCallback?.onReceiveValue(arrayOf(fileUri))
+                                                webView?.post {
+                                                    webView.evaluateJavascript(
+                                                        "window.autoPpFileChosen = true; if(window.autoPpPulse){window.autoPpPulse();}",
+                                                        null
+                                                    )
+                                                }
+                                                return true
+                                            }
+                                        }
+                                        return onRequestFileChooser(filePathCallback)
+                                    }
+                                }
+                                val initialAutoUrl = pendingAutoPpUrl ?: if (viewModel.uiState.value.isAutoPpTabOpen) {
+                                    Z.FACEBOOK_PROFILE_DESKTOP_URL
+                                } else {
+                                    "about:blank"
+                                }
+                                pendingAutoPpUrl = null
+                                loadUrl(initialAutoUrl)
+                                autoPpWebView = this
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .alpha(0f)
+                    )
+                }
+
+                // Hidden Live UID Checker WebView (runs invisibly behind Main WebView)
+                if (state.isUidCheckTabOpen) {
+                    DisposableEffect(uidCheckWebViewGen) {
+                        onDispose {
+                            try {
+                                uidCheckWebView?.stopLoading()
+                                uidCheckWebView?.destroy()
+                            } catch (_: Exception) {}
+                            uidCheckWebView = null
+                        }
+                    }
+                    key(uidCheckWebViewGen) {
                         AndroidView(
                             factory = { ctx ->
                                 WebView(ctx).apply {
@@ -686,83 +930,56 @@ fun RcCreateFbApp(
                                         ViewGroup.LayoutParams.MATCH_PARENT,
                                         ViewGroup.LayoutParams.MATCH_PARENT
                                     )
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                        setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                                    }
                                     isFocusable = false
                                     isFocusableInTouchMode = false
+                                    descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
                                     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-                                    setBackgroundColor(android.graphics.Color.WHITE)
+                                    setBackgroundColor(android.graphics.Color.TRANSPARENT)
                                     settings.apply {
                                         javaScriptEnabled = true
                                         domStorageEnabled = true
                                         databaseEnabled = true
-                                        userAgentString = MainViewModel.DESKTOP_UA
+                                        if (viewModel.mobileUserAgent.isNotEmpty()) {
+                                            userAgentString = viewModel.mobileUserAgent
+                                        }
                                         useWideViewPort = true
                                         loadWithOverviewMode = true
-                                        allowFileAccess = true
-                                        allowContentAccess = true
-                                        loadsImagesAutomatically = true
                                     }
                                     val wv = this
                                     CookieManager.getInstance().apply {
                                         setAcceptCookie(true)
                                         setAcceptThirdPartyCookies(wv, true)
                                     }
-                                    addJavascriptInterface(AutoPpBridge(viewModel), "AutoPpBridge")
+                                    addJavascriptInterface(UidCheckBridge(viewModel), "UidCheckBridge")
                                     webViewClient = object : WebViewClient() {
-                                        override fun onPageCommitVisible(view: WebView?, url: String?) {
-                                            super.onPageCommitVisible(view, url)
-                                            viewModel.onAutoPpPageFinished(url)
-                                        }
-
                                         override fun onPageFinished(view: WebView?, url: String?) {
                                             super.onPageFinished(view, url)
-                                            viewModel.onAutoPpPageFinished(url)
+                                            viewModel.onUidCheckPageFinished(url)
                                         }
 
                                         override fun onRenderProcessGone(
                                             view: WebView?,
                                             detail: RenderProcessGoneDetail?
                                         ): Boolean {
-                                            (view?.parent as? ViewGroup)?.removeView(view)
-                                            view?.destroy()
-                                            if (autoPpWebView === view) autoPpWebView = null
-                                            autoPpWebViewGen++
+                                            try {
+                                                (view?.parent as? ViewGroup)?.removeView(view)
+                                                view?.destroy()
+                                            } catch (_: Exception) {}
+                                            if (uidCheckWebView === view) uidCheckWebView = null
+                                            uidCheckWebViewGen++
                                             return true
                                         }
                                     }
-                                    webChromeClient = object : WebChromeClient() {
-                                        override fun onShowFileChooser(
-                                            webView: WebView?,
-                                            filePathCallback: ValueCallback<Array<Uri>>?,
-                                            fileChooserParams: FileChooserParams?
-                                        ): Boolean {
-                                            val autoPath = latestAutoPpFilePath
-                                            if (autoPath.isNotEmpty()) {
-                                                val file = File(autoPath)
-                                                if (file.exists()) {
-                                                    val fileUri = try {
-                                                        FileProvider.getUriForFile(
-                                                            ctx,
-                                                            "${ctx.packageName}.fileprovider",
-                                                            file
-                                                        )
-                                                    } catch (_: Exception) {
-                                                        Uri.fromFile(file)
-                                                    }
-                                                    filePathCallback?.onReceiveValue(arrayOf(fileUri))
-                                                    webView?.post {
-                                                        webView.evaluateJavascript("window.autoPpFileChosen = true;", null)
-                                                    }
-                                                    return true
-                                                }
-                                            }
-                                            return onRequestFileChooser(filePathCallback)
-                                        }
-                                    }
-                                    loadUrl(Z.FACEBOOK_PROFILE_DESKTOP_URL)
-                                    autoPpWebView = this
+                                    loadUrl(Z.DONGVAN_CHECK_UID_URL)
+                                    uidCheckWebView = this
                                 }
                             },
-                            modifier = Modifier.fillMaxSize()
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .alpha(0f)
                         )
                     }
                 }
@@ -771,7 +988,7 @@ fun RcCreateFbApp(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color.White)
+                        .background(palette.panelBackground)
                 ) {
                     key(mainWebViewGen) {
                         AndroidView(
@@ -784,7 +1001,10 @@ fun RcCreateFbApp(
                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                         setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                                     }
-                                    setBackgroundColor(android.graphics.Color.WHITE)
+                                    setBackgroundColor(
+                                        if (state.isDarkTheme) android.graphics.Color.parseColor("#0F172A")
+                                        else android.graphics.Color.WHITE
+                                    )
                                     settings.apply {
                                         javaScriptEnabled = true
                                         domStorageEnabled = true
@@ -965,6 +1185,7 @@ fun RcCreateFbApp(
             bgWebView1?.destroy()
             twoFaWebView?.destroy()
             autoPpWebView?.destroy()
+            uidCheckWebView?.destroy()
         }
     }
 
@@ -988,6 +1209,7 @@ fun RcCreateFbApp(
         onSaveMailMod = { list, key -> viewModel.saveMailMod(list, key) },
         onExportCsv = { viewModel.exportSheetCsv() },
         onCopyAllSheet = { viewModel.copyAllSheetExcelFormat() },
+        onCheckSheetUids = { viewModel.startSheetUidCheck() },
         onClearSheet = { viewModel.clearSheetData() },
         onSaveTwoFaPrompt = { uid, cookies, mode, secret ->
             viewModel.saveTwoFaPromptRow(uid, cookies, mode, secret)
@@ -1002,8 +1224,20 @@ fun RcCreateFbApp(
         onSelectPpCategory = { category ->
             viewModel.startAutoPpUpload(category)
         },
+        onToggleCustomPpMode = { enabled ->
+            viewModel.setCustomPpMode(enabled)
+        },
+        onPickCustomPpFolder = {
+            onPickCustomPpFolder()
+        },
+        onUseCustomPp = {
+            viewModel.startAutoPpCustomUpload()
+        },
         onSetUserAgent = { ua ->
             viewModel.setCustomUserAgent(ua)
+        },
+        onLoginCookie = { cookie ->
+            viewModel.loginWithCookie(cookie)
         }
     )
 
@@ -1248,14 +1482,19 @@ private fun performNativeTap(webView: WebView?, xRatio: Float, yRatio: Float) {
     val px = xRatio.coerceIn(0.02f, 0.98f) * wv.width
     val py = yRatio.coerceIn(0.02f, 0.98f) * wv.height
     val downTime = SystemClock.uptimeMillis()
-    val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, px, py, 0)
-    val up = MotionEvent.obtain(downTime, downTime + 30L, MotionEvent.ACTION_UP, px, py, 0)
+    val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, px, py, 0).apply {
+        source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+    }
     wv.dispatchTouchEvent(down)
     wv.postDelayed({
+        val upTime = SystemClock.uptimeMillis()
+        val up = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, px, py, 0).apply {
+            source = android.view.InputDevice.SOURCE_TOUCHSCREEN
+        }
         wv.dispatchTouchEvent(up)
         down.recycle()
         up.recycle()
-    }, 30L)
+    }, 40L)
 }
 
 @Keep
@@ -1273,7 +1512,27 @@ class AutoPpBridge(private val viewModel: MainViewModel) {
     }
 
     @JavascriptInterface
+    fun onFailed(reason: String) {
+        mainHandler.post { viewModel.onAutoPpFailed(reason) }
+    }
+
+    @JavascriptInterface
     fun tapAtRatio(xRatio: Float, yRatio: Float) {
         mainHandler.post { viewModel.requestAutoPpNativeTap(xRatio, yRatio) }
+    }
+}
+
+@Keep
+class UidCheckBridge(private val viewModel: MainViewModel) {
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    @JavascriptInterface
+    fun onStatus(status: String) {
+        mainHandler.post { viewModel.onUidCheckProgress(status) }
+    }
+
+    @JavascriptInterface
+    fun onResults(liveRaw: String, deadRaw: String, isFinished: Boolean) {
+        mainHandler.post { viewModel.onUidCheckResultsUpdated(liveRaw, deadRaw, isFinished) }
     }
 }

@@ -1,60 +1,41 @@
 package com.example
 
-import com.example.data.PhoneCountryResolver
-import com.example.data.ProxyLineParser
-import com.example.data.ProxyProtocol
-import org.junit.Assert.*
+import com.example.data.PpCategory
+import com.example.data.ProfilePhotoBank
+import com.example.data.TotpHelper
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ExampleUnitTest {
     @Test
-    fun phoneCountryResolver_resolvesExpectedIsoCodes() {
-        assertEquals("bd", PhoneCountryResolver.resolveCountryIso("+8801712345678"))
-        assertEquals("gn", PhoneCountryResolver.resolveCountryIso("22467001122"))
-        assertEquals("id", PhoneCountryResolver.resolveCountryIso("628123456789"))
-        assertEquals("us", PhoneCountryResolver.resolveCountryIso("12025550199"))
-        assertEquals("ng", PhoneCountryResolver.resolveCountryIso("2348012345678"))
-        assertEquals("gb", PhoneCountryResolver.resolveCountryIso("447400123456"))
+    fun totpHelper_extractsCodeCorrectly() {
+        assertEquals("123456", TotpHelper.extractCode("Your Facebook code is fb-123456"))
+        assertEquals("654321", TotpHelper.extractCode("Code: 654 321"))
     }
 
     @Test
-    fun proxyLineParser_parsesFormatsAndAutoCountry() {
-        val p1 = ProxyLineParser.parse("geo.iproyal.com:12321:myuser:pass_country-{cc}", ProxyProtocol.SOCKS5, "bd")
-        assertNotNull(p1)
-        assertEquals(ProxyProtocol.SOCKS5, p1!!.protocol)
-        assertEquals("geo.iproyal.com", p1.host)
-        assertEquals(12321, p1.port)
-        assertEquals("myuser", p1.username)
-        assertEquals("pass_country-bd", p1.password)
+    fun totpHelper_generatesSixDigitCode() {
+        val code = TotpHelper.generateTOTP("JBSWY3DPEHPK3PXP")
+        assertEquals(6, code.length)
+        assertTrue(code.all { it.isDigit() })
+    }
 
-        val p2 = ProxyLineParser.parse("http://user-country-US:secret@pr.oxylabs.io:7777", ProxyProtocol.SOCKS5, "id")
-        assertNotNull(p2)
-        assertEquals(ProxyProtocol.HTTPS, p2!!.protocol)
-        assertEquals("pr.oxylabs.io", p2.host)
-        assertEquals(7777, p2.port)
-        assertEquals("user-country-ID", p2.username)
-        assertEquals("secret", p2.password)
-
-        val p3 = ProxyLineParser.parse("192.168.1.10:1080", ProxyProtocol.SOCKS5, null)
-        assertNotNull(p3)
-        assertEquals("192.168.1.10", p3!!.host)
-        assertEquals(1080, p3.port)
-        assertEquals("", p3.username)
-
-        // user:pass:host:port & smart residential Auto CN fallback
-        val p4 = ProxyLineParser.parse("myuser:mypass:geo.iproyal.com:12321", ProxyProtocol.SOCKS5, "bd")
-        assertNotNull(p4)
-        assertEquals("geo.iproyal.com", p4!!.host)
-        assertEquals(12321, p4.port)
-        assertEquals("myuser", p4.username)
-        assertEquals("mypass_country-bd", p4.password)
-
-        // space / pipe separated
-        val p5 = ProxyLineParser.parse("10.0.0.1 8080 u1 p1", ProxyProtocol.HTTPS, null)
-        assertNotNull(p5)
-        assertEquals("10.0.0.1", p5!!.host)
-        assertEquals(8080, p5.port)
-        assertEquals("u1", p5.username)
-        assertEquals("p1", p5.password)
+    @Test
+    fun profilePhotoBank_has40000UniqueDesignsPerCategory() {
+        for (cat in PpCategory.entries) {
+            val seen = HashSet<Int>(cat.totalCount)
+            for (i in 0 until cat.totalCount) {
+                val p = ProfilePhotoBank.permute40k(i, cat)
+                assertTrue("Out of bounds for $cat at $i: $p", p in 0 until cat.totalCount)
+                seen.add(p)
+            }
+            assertEquals("Duplicate indices found for $cat", cat.totalCount, seen.size)
+            assertNotEquals(
+                ProfilePhotoBank.permute40k(0, cat),
+                ProfilePhotoBank.permute40k(1, cat)
+            )
+        }
     }
 }

@@ -46,6 +46,9 @@ object BackgroundPollingEngine {
     private var activeOtpConn: HttpURLConnection? = null
     private val processedOtpIds = HashSet<String>()
 
+    private val mailOtpToken = AtomicLong(0L)
+    private var mailOtpJob: Job? = null
+
     @Volatile
     private var noticesPollingJob: Job? = null
 
@@ -283,6 +286,64 @@ object BackgroundPollingEngine {
         }
     }
 
+    fun startMailModOtpPolling(
+        context: Context,
+        email: String,
+        pass: String,
+        rToken: String,
+        cId: String,
+        dongVanApiKey: String
+    ) {
+        val appCtx = context.applicationContext
+        stopMailModOtpPolling()
+        val cleanEmail = email.trim()
+        if (cleanEmail.isEmpty()) return
+
+        ensureChannels(appCtx)
+        val myToken = mailOtpToken.incrementAndGet()
+        val dvApiKey = dongVanApiKey.ifEmpty { Z.DEFAULT_DONGVAN_API_KEY }
+        OtpManager.publishLiveStatus(cleanEmail, "Mail: $cleanEmail")
+
+        mailOtpJob = engineScope.launch {
+            while (isActive && mailOtpToken.get() == myToken) {
+                val code = try {
+                    RcApiClient.fetchDongVanOtp(cleanEmail, pass, rToken, cId, dvApiKey)
+                } catch (_: Exception) {
+                    null
+                }
+                if (mailOtpToken.get() != myToken) break
+                if (!code.isNullOrEmpty()) {
+                    OtpManager.setPendingAutoCopyOtp(appCtx, code)
+                    OtpManager.publishLiveStatus(
+                        number = cleanEmail,
+                        statusText = "Mail OTP: $code",
+                        otpCode = code,
+                        message = "Email: $cleanEmail",
+                        isReceived = true,
+                        isFinished = true
+                    )
+                    mainHandler.post {
+                        copyToClipboard(appCtx, "MAIL_OTP", code, showToast = false)
+                        showOtpNotification(appCtx, code, "Email: $cleanEmail")
+                    }
+                    stopMailModOtpPolling()
+                    break
+                }
+                delay(4000L)
+            }
+        }
+    }
+
+    fun stopMailModOtpPolling() {
+        mailOtpToken.incrementAndGet()
+        mailOtpJob?.cancel()
+        mailOtpJob = null
+    }
+
+    fun hasActivePolling(): Boolean {
+        return otpPollingJob?.isActive == true || mailOtpJob?.isActive == true
+    }
+
     fun showOtpNotification(context: Context, otpCode: String, message: String) {
         try {
             ensureChannels(context)
@@ -321,6 +382,31 @@ object BackgroundPollingEngine {
 
             val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             manager?.notify(2000 + (otpCode.hashCode() and 0xFFFF), notification)
+        } catch (_: Exception) {}
+    }
+
+    fun showAutoPpCompletedNotification(context: Context, message: String) {
+        try {
+            ensureChannels(context)
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+            val openPending = PendingIntent.getActivity(
+                context,
+                7701,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notification = NotificationCompat.Builder(context, NOTICES_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+                .setContentTitle("✅ Auto PP Uploaded")
+                .setContentText(message)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setContentIntent(openPending)
+                .build()
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            manager?.notify(7701, notification)
         } catch (_: Exception) {}
     }
 }

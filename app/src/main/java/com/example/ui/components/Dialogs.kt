@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shuffle
@@ -43,14 +44,20 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -72,12 +79,16 @@ import com.example.data.FbLanguageOption
 import com.example.data.NoticeItem
 import com.example.data.OtpRecord
 import com.example.data.PpCategory
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Key
+import com.example.data.CustomPpFolderManager
 import com.example.data.ProfilePhotoBank
-import com.example.data.ProxyCountryMode
-import com.example.data.ProxyProtocol
 import com.example.data.TerminalRangeItem
 import com.example.data.copyToClipboard
 import com.example.ui.theme.BrandCyan
+import com.example.ui.theme.Btn2FaPurple
 import com.example.ui.theme.LocalRcPalette
 import com.example.viewmodel.ActiveDialog
 import com.example.viewmodel.MainUiState
@@ -106,15 +117,26 @@ fun RcDialogsHost(
     onSaveMailMod: (String, String) -> Unit,
     onExportCsv: () -> Unit,
     onCopyAllSheet: () -> Unit,
+    onCheckSheetUids: () -> Unit = {},
     onClearSheet: () -> Unit,
     onSaveTwoFaPrompt: (uid: String, cookies: String, mode: Int, secret: String) -> Unit,
     onClearOtpHistory: () -> Unit,
     onSelectFbLanguage: (FbLanguageOption) -> Unit,
     onSelectPpCategory: (PpCategory) -> Unit,
-    onSetUserAgent: (String) -> Unit
+    onToggleCustomPpMode: (Boolean) -> Unit = {},
+    onPickCustomPpFolder: () -> Unit = {},
+    onUseCustomPp: () -> Unit = {},
+    onSetUserAgent: (String) -> Unit,
+    onLoginCookie: (String) -> Unit
 ) {
     when (val dialog = state.activeDialog) {
         ActiveDialog.None -> Unit
+        ActiveDialog.LoginCookie -> {
+            LoginCookieDialog(
+                onDismiss = onDismiss,
+                onLogin = onLoginCookie
+            )
+        }
         ActiveDialog.RangePicker -> {
             RangePickerDialog(
                 state = state,
@@ -176,9 +198,13 @@ fun RcDialogsHost(
         ActiveDialog.SheetPreview -> {
             SheetPreviewDialog(
                 sheetData = state.savedSheetData,
+                uidCheckStatuses = state.uidCheckStatuses,
+                isUidChecking = state.isUidCheckTabOpen,
+                uidCheckStatusText = state.uidCheckStatusText,
                 onDismiss = onDismiss,
                 onDownloadCsv = onExportCsv,
                 onCopyAll = onCopyAllSheet,
+                onCheck = onCheckSheetUids,
                 onClear = onClearSheet
             )
         }
@@ -198,8 +224,12 @@ fun RcDialogsHost(
         }
         ActiveDialog.AutoPpPicker -> {
             AutoPpPickerDialog(
+                state = state,
                 onDismiss = onDismiss,
-                onSelectCategory = onSelectPpCategory
+                onSelectCategory = onSelectPpCategory,
+                onToggleCustomMode = onToggleCustomPpMode,
+                onPickCustomFolder = onPickCustomPpFolder,
+                onUseCustomPp = onUseCustomPp
             )
         }
         ActiveDialog.UserAgentPicker -> {
@@ -207,6 +237,20 @@ fun RcDialogsHost(
                 currentUserAgent = state.currentUserAgent,
                 onDismiss = onDismiss,
                 onSave = onSetUserAgent
+            )
+        }
+        ActiveDialog.ConfirmClearSheet -> {
+            val rowCount = remember(state.savedSheetData) {
+                if (state.savedSheetData.isBlank()) 0
+                else state.savedSheetData.trim().split("\n").count { it.isNotEmpty() }
+            }
+            ConfirmClearSheetDialog(
+                rowCount = rowCount,
+                onDismiss = onDismiss,
+                onConfirm = {
+                    onClearSheet()
+                    onDismiss()
+                }
             )
         }
 
@@ -837,15 +881,34 @@ private fun TwoFaSavePromptDialog(
 @Composable
 private fun SheetPreviewDialog(
     sheetData: String,
+    uidCheckStatuses: Map<String, String> = emptyMap(),
+    isUidChecking: Boolean = false,
+    uidCheckStatusText: String = "",
     onDismiss: () -> Unit,
     onDownloadCsv: () -> Unit,
     onCopyAll: () -> Unit,
+    onCheck: () -> Unit = {},
     onClear: () -> Unit
 ) {
     val context = LocalContext.current
+    var showConfirmClear by remember { mutableStateOf(false) }
     val rows = remember(sheetData) {
         if (sheetData.isEmpty()) emptyList()
         else sheetData.trim().split("\n").filter { it.isNotEmpty() }
+    }
+    val uidRegex = remember { Regex("\\d{4,25}") }
+    val (liveCount, deadCount) = remember(rows, uidCheckStatuses) {
+        var live = 0
+        var dead = 0
+        rows.forEach { row ->
+            val rawUid = row.split(",").firstOrNull()?.trim()?.replace("\"", "").orEmpty()
+            val cleanUid = uidRegex.find(rawUid)?.value ?: rawUid
+            when (uidCheckStatuses[cleanUid] ?: uidCheckStatuses[rawUid]) {
+                "LIVE" -> live++
+                "DEAD" -> dead++
+            }
+        }
+        live to dead
     }
 
     Dialog(
@@ -877,14 +940,42 @@ private fun SheetPreviewDialog(
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
                     )
+                    if (liveCount > 0 || deadCount > 0) {
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = "✅ $liveCount Live   •   ❌ $deadCount Dead",
+                            color = Color(0xFFCBD5E1),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    if (isUidChecking) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(12.dp),
+                                strokeWidth = 1.8.dp,
+                                color = Color(0xFF38BDF8)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = uidCheckStatusText.ifBlank { "Checking Live UIDs..." },
+                                color = Color(0xFF38BDF8),
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
                 Box(
                     modifier = Modifier
-                        .size(32.dp)
+                        .size(36.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(Color(0xFF28151E))
                         .border(1.dp, Color(0xFF4C1D24), RoundedCornerShape(10.dp))
-                        .clickable(onClick = onDismiss),
+                        .clickable(onClick = onDismiss)
+                        .testTag("btn_sheet_preview_close"),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
@@ -906,44 +997,81 @@ private fun SheetPreviewDialog(
                     onClick = onDownloadCsv,
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF059669)),
-                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 4.dp),
                     modifier = Modifier
-                        .weight(1.2f)
-                        .height(38.dp)
+                        .weight(0.95f)
+                        .height(40.dp)
+                        .testTag("btn_sheet_preview_csv")
                 ) {
                     Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("CSV", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.width(3.dp))
+                    Text("CSV", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                 }
                 Button(
                     onClick = onCopyAll,
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
-                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 4.dp),
                     modifier = Modifier
-                        .weight(1f)
-                        .height(38.dp)
+                        .weight(1.1f)
+                        .height(40.dp)
+                        .testTag("btn_sheet_preview_copy_all")
                 ) {
                     Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Copy All", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.width(3.dp))
+                    Text("Copy", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                 }
                 Button(
-                    onClick = {
-                        onClear()
-                        onDismiss()
-                    },
+                    onClick = onCheck,
+                    enabled = rows.isNotEmpty() && !isUidChecking,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
+                    contentPadding = PaddingValues(horizontal = 4.dp),
+                    modifier = Modifier
+                        .weight(1.05f)
+                        .height(40.dp)
+                        .testTag("btn_sheet_preview_check")
+                ) {
+                    if (isUidChecking) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(13.dp),
+                            strokeWidth = 1.8.dp,
+                            color = Color.White
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("Checking", fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                    } else {
+                        Icon(Icons.Filled.Check, contentDescription = "Check Live UID", modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text("Check", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
+                    }
+                }
+                Button(
+                    onClick = { showConfirmClear = true },
                     shape = RoundedCornerShape(10.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
-                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 4.dp),
                     modifier = Modifier
-                        .weight(0.85f)
-                        .height(38.dp)
+                        .weight(0.95f)
+                        .height(40.dp)
+                        .testTag("btn_sheet_preview_clear")
                 ) {
                     Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Clear", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.width(3.dp))
+                    Text("Clear", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                 }
+            }
+
+            if (showConfirmClear) {
+                ConfirmClearSheetDialog(
+                    rowCount = rows.size,
+                    onDismiss = { showConfirmClear = false },
+                    onConfirm = {
+                        showConfirmClear = false
+                        onClear()
+                        onDismiss()
+                    }
+                )
             }
 
             Spacer(modifier = Modifier.height(12.dp))
@@ -974,14 +1102,27 @@ private fun SheetPreviewDialog(
                 ) {
                     itemsIndexed(rows) { index, row ->
                         val cols = row.split(",")
-                        val uid = cols.getOrNull(0)?.trim()?.replace("\"", "") ?: ""
+                        val uidRaw = cols.getOrNull(0)?.trim()?.replace("\"", "") ?: ""
+                        val cleanUid = uidRegex.find(uidRaw)?.value ?: uidRaw
                         val pass = cols.getOrNull(1)?.trim()?.replace("\"", "") ?: ""
+                        val uidStatus = uidCheckStatuses[cleanUid] ?: uidCheckStatuses[uidRaw]
+                        val statusBadge = when (uidStatus) {
+                            "LIVE" -> "✅"
+                            "DEAD" -> "❌"
+                            else -> ""
+                        }
+                        val cardBorderColor = when (uidStatus) {
+                            "LIVE" -> Color(0xFF10B981)
+                            "DEAD" -> Color(0xFFEF4444)
+                            else -> Color(0xFF334155)
+                        }
+
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(Color(0xFF1E293B))
-                                .border(1.dp, Color(0xFF334155), RoundedCornerShape(12.dp))
+                                .border(1.dp, cardBorderColor, RoundedCornerShape(12.dp))
                                 .padding(horizontal = 12.dp, vertical = 10.dp)
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -998,8 +1139,12 @@ private fun SheetPreviewDialog(
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "UID: $uid",
-                                    color = Color(0xFFF1F5F9),
+                                    text = if (statusBadge.isNotEmpty()) "UID: $cleanUid $statusBadge" else "UID: $cleanUid",
+                                    color = when (uidStatus) {
+                                        "LIVE" -> Color(0xFF6EE7B7)
+                                        "DEAD" -> Color(0xFFFCA5A5)
+                                        else -> Color(0xFFF1F5F9)
+                                    },
                                     fontSize = 13.sp,
                                     fontFamily = FontFamily.Monospace,
                                     modifier = Modifier.weight(1f),
@@ -1011,7 +1156,7 @@ private fun SheetPreviewDialog(
                                     color = Color(0xFF38BDF8),
                                     bg = Color(0xFF0C243B),
                                     border = Color(0xFF1D4ED8),
-                                    onClick = { copyToClipboard(context, "UID", uid) }
+                                    onClick = { copyToClipboard(context, "UID", cleanUid) }
                                 )
                             }
                             Spacer(modifier = Modifier.height(6.dp))
@@ -1381,23 +1526,111 @@ private fun LanguagePickerDialog(
 }
 
 @Composable
-private fun AutoPpPickerDialog(
+private fun ConfirmClearSheetDialog(
+    rowCount: Int,
     onDismiss: () -> Unit,
-    onSelectCategory: (PpCategory) -> Unit
+    onConfirm: () -> Unit
+) {
+    val palette = LocalRcPalette.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.dialogBackground,
+        title = {
+            Text(
+                text = "⚠️ Sheet Clear Confirm?",
+                color = palette.primaryText,
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp
+            )
+        },
+        text = {
+            Text(
+                text = if (rowCount > 0) {
+                    "আপনি কি নিশ্চিত যে শিট থেকে সব ($rowCount টি) সেভ করা অ্যাকাউন্ট ক্লিয়ার করতে চান? ক্লিয়ার করলে আর ফিরে পাওয়া যাবে না।"
+                } else {
+                    "আপনি কি নিশ্চিত যে Excel Sheet ক্লিয়ার করতে চান?"
+                },
+                color = palette.secondaryText,
+                fontSize = 13.sp,
+                lineHeight = 19.sp
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("btn_confirm_clear_sheet")
+            ) {
+                Text("হ্যাঁ, ক্লিয়ার করুন", color = Color.White, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("btn_cancel_clear_sheet")
+            ) {
+                Text("না, বাতিল করুন", color = palette.secondaryText)
+            }
+        }
+    )
+}
+
+@Composable
+private fun AutoPpPickerDialog(
+    state: MainUiState,
+    onDismiss: () -> Unit,
+    onSelectCategory: (PpCategory) -> Unit,
+    onToggleCustomMode: (Boolean) -> Unit,
+    onPickCustomFolder: () -> Unit,
+    onUseCustomPp: () -> Unit
 ) {
     val context = LocalContext.current
     var shuffleVersion by remember { mutableIntStateOf(0) }
-    val currentIndices = remember(shuffleVersion) {
+    var isSyncingCloud by remember { mutableStateOf(true) }
+    var customPreviewBitmap by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+
+    LaunchedEffect(state.autoPpCompletedSeq) {
+        isSyncingCloud = true
+        withContext(Dispatchers.IO) {
+            ProfilePhotoBank.syncAllCategoriesFromCloud(context)
+        }
+        isSyncingCloud = false
+        shuffleVersion++
+    }
+
+    LaunchedEffect(state.customPpPreviewUri, state.isCustomPpMode, state.autoPpCompletedSeq) {
+        customPreviewBitmap = if (state.customPpPreviewUri.isNotEmpty()) {
+            withContext(Dispatchers.IO) {
+                CustomPpFolderManager.loadPreviewBitmap(context, state.customPpPreviewUri, maxSize = 180)
+            }
+        } else null
+    }
+
+    val currentIndices = remember(shuffleVersion, state.autoPpCompletedSeq, state.autoPpPhotoIndex, state.isAutoPpTabOpen) {
         mapOf(
             PpCategory.MALE to ProfilePhotoBank.currentIndex(context, PpCategory.MALE),
             PpCategory.FEMALE to ProfilePhotoBank.currentIndex(context, PpCategory.FEMALE),
             PpCategory.NATURE to ProfilePhotoBank.currentIndex(context, PpCategory.NATURE)
         )
     }
+    val remainingCounts = remember(shuffleVersion, state.autoPpCompletedSeq, state.autoPpPhotoIndex, state.isAutoPpTabOpen) {
+        mapOf(
+            PpCategory.MALE to ProfilePhotoBank.getRemainingCount(context, PpCategory.MALE),
+            PpCategory.FEMALE to ProfilePhotoBank.getRemainingCount(context, PpCategory.FEMALE),
+            PpCategory.NATURE to ProfilePhotoBank.getRemainingCount(context, PpCategory.NATURE)
+        )
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
     ) {
         Column(
             modifier = Modifier
@@ -1413,129 +1646,309 @@ private fun AutoPpPickerDialog(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "📸 Auto PP • Select Photo Pack",
+                        text = "📸 Auto PP • Photo Source",
                         color = Color(0xFFF8FAFC),
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "40k+ Built-in Unique Photos • Desktop Auto Upload",
+                        text = if (state.isCustomPpMode) {
+                            "Custom Folder Mode • Rotates Every Pic"
+                        } else if (isSyncingCloud) {
+                            "Syncing global pool..."
+                        } else {
+                            "40,000 Unique Designs Each • One-Time Global Use"
+                        },
                         color = Color(0xFFFB923C),
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                 }
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(Color(0xFF172554))
-                        .border(1.dp, Color(0xFF2563EB), RoundedCornerShape(10.dp))
-                        .clickable {
-                            ProfilePhotoBank.randomizeAllIndices(context)
-                            shuffleVersion++
-                        }
-                        .testTag("btn_shuffle_auto_pp"),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Shuffle,
-                        contentDescription = "Shuffle Preview Photos",
-                        tint = Color(0xFF60A5FA),
-                        modifier = Modifier.size(16.dp)
-                    )
+                if (!state.isCustomPpMode) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF172554))
+                            .border(1.dp, Color(0xFF2563EB), RoundedCornerShape(10.dp))
+                            .clickable {
+                                ProfilePhotoBank.randomizeAllIndices(context)
+                                shuffleVersion++
+                            }
+                            .testTag("btn_shuffle_auto_pp"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Shuffle,
+                            contentDescription = "Shuffle Preview Photos",
+                            tint = Color(0xFF60A5FA),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
                 }
-                Spacer(modifier = Modifier.width(8.dp))
                 Box(
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(40.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .background(Color(0xFF28151E))
                         .border(1.dp, Color(0xFF4C1D24), RoundedCornerShape(10.dp))
-                        .clickable(onClick = onDismiss),
+                        .clickable(onClick = onDismiss)
+                        .testTag("btn_close_auto_pp"),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Close,
                         contentDescription = "Close",
                         tint = Color(0xFFEF4444),
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
-            PpCategory.entries.forEach { category ->
-                val idx = currentIndices[category] ?: 0
-                val previewBitmap = remember(category, idx, shuffleVersion) {
-                    ProfilePhotoBank.renderThumbnailBitmap(context, category, idx, targetSize = 160).asImageBitmap()
+            // Auto <-> Custom Switch Bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color(0xFF111827))
+                    .border(
+                        1.dp,
+                        if (state.isCustomPpMode) Color(0xFFEA580C) else Color(0xFF334155),
+                        RoundedCornerShape(12.dp)
+                    )
+                    .clickable { onToggleCustomMode(!state.isCustomPpMode) }
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                    .testTag("dialog_custom_pp_switch_row"),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (state.isCustomPpMode) "Mode: Custom Folder (ON)" else "Mode: Auto 40k Packs",
+                        color = Color(0xFFF8FAFC),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Switch between Built-in Auto & Your Folder",
+                        color = Color(0xFF94A3B8),
+                        fontSize = 10.5.sp
+                    )
                 }
-                val accentColor = when (category) {
-                    PpCategory.MALE -> Color(0xFF38BDF8)
-                    PpCategory.FEMALE -> Color(0xFFF472B6)
-                    PpCategory.NATURE -> Color(0xFF34D399)
-                }
-                val badgeText = when (category) {
-                    PpCategory.MALE -> "👨 Male Portraits"
-                    PpCategory.FEMALE -> "👩 Female Portraits"
-                    PpCategory.NATURE -> "🌿 Nature Landscapes"
-                }
+                Switch(
+                    checked = state.isCustomPpMode,
+                    onCheckedChange = onToggleCustomMode,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = Color(0xFFEA580C),
+                        uncheckedThumbColor = Color(0xFF94A3B8),
+                        uncheckedTrackColor = Color(0xFF1E293B)
+                    ),
+                    modifier = Modifier.testTag("dialog_custom_pp_switch")
+                )
+            }
 
-                Row(
+            Spacer(modifier = Modifier.height(10.dp))
+
+            if (state.isCustomPpMode) {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 5.dp)
                         .clip(RoundedCornerShape(14.dp))
                         .background(Color(0xFF111827))
-                        .border(1.2.dp, accentColor.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
-                        .clickable { onSelectCategory(category) }
-                        .padding(10.dp)
-                        .testTag("auto_pp_option_${category.name.lowercase()}"),
-                    verticalAlignment = Alignment.CenterVertically
+                        .border(1.2.dp, Color(0xFFFB923C).copy(alpha = 0.6f), RoundedCornerShape(14.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Image(
-                        bitmap = previewBitmap,
-                        contentDescription = "${category.label} preview photo",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .size(58.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .border(1.dp, accentColor, RoundedCornerShape(12.dp))
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = badgeText,
-                            color = Color(0xFFF8FAFC),
-                            fontSize = 14.5.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = "${category.totalCount} Unique Pics • Next #${idx + 1}",
-                            color = accentColor,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "Opens separate Desktop tab & auto uploads",
-                            color = Color(0xFF94A3B8),
-                            fontSize = 10.5.sp
-                        )
-                    }
-                    Surface(
-                        color = accentColor.copy(alpha = 0.16f),
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.5f))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Text(
-                            text = "AUTO",
-                            color = accentColor,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        val bmp = customPreviewBitmap
+                        if (bmp != null) {
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = "Next Custom PP Preview",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(64.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .border(1.2.dp, Color(0xFFFB923C), RoundedCornerShape(12.dp))
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(64.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0xFF1E293B))
+                                    .border(1.2.dp, Color(0xFF475569), RoundedCornerShape(12.dp)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.FolderOpen,
+                                    contentDescription = "Folder",
+                                    tint = Color(0xFFFB923C),
+                                    modifier = Modifier.size(28.dp)
+                                )
+                            }
+                        }
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (state.customPpFolderName.isNotEmpty()) {
+                                    "📁 ${state.customPpFolderName}"
+                                } else {
+                                    "📁 No Folder Selected"
+                                },
+                                color = Color(0xFFF8FAFC),
+                                fontSize = 14.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = if (state.customPpCount > 0) {
+                                    "${state.customPpCount} Photos • Next #${state.customPpNextIndex + 1} (Cycles All)"
+                                } else {
+                                    "Choose a folder containing photos"
+                                },
+                                color = Color(0xFF38BDF8),
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onPickCustomFolder,
+                            border = BorderStroke(1.dp, Color(0xFF38BDF8)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("btn_dialog_pick_custom_folder")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.FolderOpen,
+                                contentDescription = null,
+                                tint = Color(0xFF38BDF8),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (state.customPpCount > 0) "Change Folder" else "Choose Folder",
+                                color = Color(0xFF38BDF8),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+
+                        if (state.customPpCount > 0) {
+                            Button(
+                                onClick = onUseCustomPp,
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEA580C)),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .weight(1.1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("btn_dialog_use_custom_pp")
+                            ) {
+                                Text(
+                                    text = "AUTO UPLOAD",
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                PpCategory.entries.forEach { category ->
+                    val idx = currentIndices[category] ?: 0
+                    val remaining = remainingCounts[category] ?: category.totalCount
+                    val previewBitmap by produceState(
+                        initialValue = ProfilePhotoBank.renderThumbnailBitmap(context, category, idx, targetSize = 180),
+                        key1 = category,
+                        key2 = idx,
+                        key3 = shuffleVersion
+                    ) {
+                        value = ProfilePhotoBank.loadThumbnailBitmap(context, category, idx, targetSize = 180)
+                    }
+                    val accentColor = when (category) {
+                        PpCategory.MALE -> Color(0xFF38BDF8)
+                        PpCategory.FEMALE -> Color(0xFFF472B6)
+                        PpCategory.NATURE -> Color(0xFF34D399)
+                    }
+                    val badgeText = when (category) {
+                        PpCategory.MALE -> "👨 Male Portraits"
+                        PpCategory.FEMALE -> "👩 Female Portraits"
+                        PpCategory.NATURE -> "🌿 Nature Landscapes"
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 5.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xFF111827))
+                            .border(1.2.dp, accentColor.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                            .clickable(enabled = remaining > 0) { onSelectCategory(category) }
+                            .padding(10.dp)
+                            .testTag("auto_pp_option_${category.name.lowercase()}"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Image(
+                            bitmap = previewBitmap.asImageBitmap(),
+                            contentDescription = "${category.label} preview photo",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(58.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .border(1.dp, accentColor, RoundedCornerShape(12.dp))
                         )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = badgeText,
+                                color = Color(0xFFF8FAFC),
+                                fontSize = 14.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "$remaining / ${category.totalCount} Left • Next #${idx + 1}",
+                                color = accentColor,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Unique look • Auto removes after 1 use",
+                                color = Color(0xFF94A3B8),
+                                fontSize = 10.5.sp
+                            )
+                        }
+                        Surface(
+                            color = accentColor.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.5f))
+                        ) {
+                            Text(
+                                text = if (remaining > 0) "AUTO" else "USED",
+                                color = accentColor,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -1968,7 +2381,134 @@ private fun UserAgentPickerDialog(
     )
 }
 
+@Composable
+private fun LoginCookieDialog(
+    onDismiss: () -> Unit,
+    onLogin: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val palette = LocalRcPalette.current
+    var cookieInput by remember { mutableStateOf("") }
 
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.dialogBackground,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Key,
+                    contentDescription = "Login Cookie",
+                    tint = Btn2FaPurple,
+                    modifier = Modifier.size(20.dp)
+                )
+                Text(
+                    text = "Login CC (Cookie Login)",
+                    color = palette.primaryText,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "Facebook কুকি (c_user, xs ইত্যাদি) নিচের বক্সে পেস্ট করুন:",
+                    color = palette.secondaryText,
+                    fontSize = 12.sp
+                )
+                OutlinedTextField(
+                    value = cookieInput,
+                    onValueChange = { cookieInput = it },
+                    label = { Text("Paste Cookie Here", fontSize = 11.sp) },
+                    placeholder = {
+                        Text(
+                            text = "c_user=1000...; xs=...; datr=...",
+                            fontSize = 11.sp,
+                            color = palette.secondaryText.copy(alpha = 0.6f)
+                        )
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(135.dp)
+                        .testTag("input_login_cookie"),
+                    maxLines = 6,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = palette.primaryText,
+                        unfocusedTextColor = palette.primaryText,
+                        focusedBorderColor = Btn2FaPurple,
+                        unfocusedBorderColor = palette.inputBorder
+                    )
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            val clip = if (cm?.hasPrimaryClip() == true) {
+                                cm.primaryClip?.getItemAt(0)?.text?.toString() ?: ""
+                            } else ""
+                            if (clip.isNotBlank()) {
+                                cookieInput = clip.trim()
+                            }
+                        },
+                        border = BorderStroke(1.dp, palette.inputBorder),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("btn_paste_cookie")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.ContentPaste,
+                            contentDescription = "Paste Cookie",
+                            tint = palette.accentCyan,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Paste", color = palette.primaryText, fontSize = 12.sp)
+                    }
 
-
+                    if (cookieInput.isNotEmpty()) {
+                        TextButton(
+                            onClick = { cookieInput = "" },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("btn_clear_cookie_input")
+                        ) {
+                            Text("Clear", color = palette.secondaryText, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onLogin(cookieInput) },
+                colors = ButtonDefaults.buttonColors(containerColor = Btn2FaPurple),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("btn_confirm_login_cookie")
+            ) {
+                Text("Login", color = Color.White, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("btn_cancel_login_cookie")
+            ) {
+                Text("Cancel", color = palette.secondaryText)
+            }
+        }
+    )
+}
 

@@ -41,6 +41,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontStyle
@@ -59,6 +61,7 @@ import com.example.ui.theme.BtnCookiesBlue
 import com.example.ui.theme.BtnDeleteRed
 import com.example.ui.theme.BtnFbBlue
 import com.example.ui.theme.BtnGetManualBlue
+import com.example.ui.theme.BtnLoginCcCyan
 import com.example.ui.theme.BtnMbasicIndigo
 import com.example.ui.theme.BtnMenuPink
 import com.example.ui.theme.BtnPassBlue
@@ -88,6 +91,7 @@ fun ControlPanel(
     on2FaClick: () -> Unit,
     on2FaGenClick: () -> Unit,
     onAutoPpClick: () -> Unit,
+    onLoginCcClick: () -> Unit,
     onRangeInputChange: (String) -> Unit,
     onGetManualClick: () -> Unit,
     onOtpStatusClick: () -> Unit,
@@ -97,6 +101,8 @@ fun ControlPanel(
     onHubLabelClick: () -> Unit
 ) {
     val palette = LocalRcPalette.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
 
     Column(
         modifier = Modifier
@@ -230,17 +236,17 @@ fun ControlPanel(
 
         Spacer(modifier = Modifier.height(7.dp))
 
-        // Row 2: PASS, 2FA, 2FA GEN, Auto PP
+        // Row 2: PASS, 2FA, 2FA GEN, Auto PP, Login CC
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             ActionPill(
                 label = "PASS",
                 color = BtnPassBlue,
                 fontStyle = FontStyle.Italic,
                 testTag = "btn_pass",
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(0.9f),
                 onClick = onPassTap,
                 onLongClick = onPassLongPress
             )
@@ -248,7 +254,7 @@ fun ControlPanel(
                 label = "2FA",
                 color = Btn2FaPurple,
                 testTag = "btn_2fa_link",
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(0.85f),
                 onClick = on2FaClick
             )
             ActionPill(
@@ -256,15 +262,26 @@ fun ControlPanel(
                 color = Btn2FaGenGreen,
                 fontStyle = FontStyle.Italic,
                 testTag = "btn_2fa_gen",
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1.05f),
                 onClick = on2FaGenClick
             )
             ActionPill(
                 label = "Auto PP",
                 color = BtnAutoPpOrange,
                 testTag = "btn_auto_pp",
-                modifier = Modifier.weight(1f),
-                onClick = onAutoPpClick
+                modifier = Modifier.weight(1.0f),
+                onClick = {
+                    focusManager.clearFocus(force = true)
+                    keyboardController?.hide()
+                    onAutoPpClick()
+                }
+            )
+            ActionPill(
+                label = "Login CC",
+                color = BtnLoginCcCyan,
+                testTag = "btn_login_cc",
+                modifier = Modifier.weight(1.05f),
+                onClick = onLoginCcClick
             )
         }
 
